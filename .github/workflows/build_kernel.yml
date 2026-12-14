@@ -1,0 +1,180 @@
+name: Build Xiaomi 14 GKI 2.0 Stage 1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: houji-gki-6.1.157-stage1
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      AOSP_DIR: ${{ github.workspace }}/aosp
+      ARTIFACT_DIR: ${{ github.workspace }}/artifacts
+      AOSP_MANIFEST_BRANCH: common-android14-6.1-2025-12
+      AOSP_TAG: android14-6.1-2025-12_r29
+      AOSP_COMMIT: 14047afecd8bfcb7685edf2d88bb65bbffa31f25
+      AOSP_BUILD_ID: "16012876"
+      EXPECTED_KERNEL_VERSION: "6.1.157"
+      EXPECTED_KERNEL_RELEASE: 6.1.157-android14-11-g14047afecd8b-ab16012876
+      BUILD_NUMBER: "16012876"
+      KSU_NEXT_REPO: https://github.com/KernelSU-Next/KernelSU-Next.git
+      KSU_NEXT_LOOKUP_BRANCH: dev
+      KSU_NEXT_COMMIT: 3438d6aa431f96a23f9e625bec3d53ce1fb14161
+      KSU_NEXT_VERSION_TAG: v3.3.0-52-g3438d6aa
+      SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
+      SUSFS_BRANCH: gki-android14-6.1
+      SUSFS_COMMIT: 5727f79e3a7175cfb0e1a754fc2ed78eaf866237
+      SUSFS_VERSION: v2.3.0
+      SUSFS_PATCH_SHA256: 9a82177c55ba1eecf25e2999abd0bb9a62eaf9087667a72a05bd42b085207781
+      BBG_REPO: https://github.com/vc-teahouse/Baseband-guard.git
+      BBG_BRANCH: main
+      BBG_COMMIT: 48d9fdea643bcb41d204541400e9d8656b97a54f
+      ANY_KERNEL3_REPO: https://github.com/osm0sis/AnyKernel3.git
+      ANY_KERNEL3_BRANCH: master
+      ANY_KERNEL3_COMMIT: 41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
+
+    steps:
+      - name: Prepare runner disk and 8GB swap
+        shell: bash
+        run: |
+          set -euo pipefail
+          before_avail="$(df -B1 --output=avail / | tail -n1 | tr -d ' ')"
+          echo "Root filesystem before cleanup:"
+          df -h /
+
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/lib/android \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/chromium \
+            /opt/google/chrome \
+            /opt/microsoft/msedge
+          sudo apt-get clean
+          sudo journalctl --vacuum-size=100M || true
+          if command -v docker >/dev/null 2>&1; then
+            sudo docker system prune -af --volumes || true
+          fi
+
+          after_avail="$(df -B1 --output=avail / | tail -n1 | tr -d ' ')"
+          freed_mib=$(( (after_avail - before_avail) / 1024 / 1024 ))
+          available_gib=$(( after_avail / 1024 / 1024 / 1024 ))
+          echo "Freed ${freed_mib} MiB; ${available_gib} GiB available on /."
+          if (( after_avail < 30 * 1024 * 1024 * 1024 )); then
+            echo "ERROR: less than 30 GiB free after runner cleanup." >&2
+            exit 1
+          fi
+
+          mem_bytes=$(( $(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) * 1024 ))
+          swap_bytes="$(free -b | awk '/^Swap:/ { print $2 }')"
+          target_swap=$(( 8 * 1024 * 1024 * 1024 ))
+          if (( mem_bytes < 32 * 1024 * 1024 * 1024 && swap_bytes < target_swap )); then
+            need_mib=$(( (target_swap - swap_bytes + 1024 * 1024 - 1) / 1024 / 1024 ))
+            swapfile=/swapfile-gki
+            if ! grep -Fxq "$swapfile" < <(swapon --show=NAME --noheadings); then
+              if [[ ! -e "$swapfile" ]]; then
+                sudo fallocate -l "${need_mib}M" "$swapfile" \
+                  || sudo dd if=/dev/zero of="$swapfile" bs=1M count="$need_mib" status=none
+                sudo chmod 600 "$swapfile"
+                sudo mkswap "$swapfile" >/dev/null
+              fi
+              sudo swapon "$swapfile"
+            fi
+          fi
+          sudo sysctl -w vm.swappiness=10 >/dev/null || true
+          sudo sysctl -w vm.vfs_cache_pressure=50 >/dev/null || true
+          final_avail="$(df -B1 --output=avail / | tail -n1 | tr -d ' ')"
+          final_gib=$(( final_avail / 1024 / 1024 / 1024 ))
+          echo "${final_gib} GiB available after swap setup."
+          if (( final_avail < 30 * 1024 * 1024 * 1024 )); then
+            echo "ERROR: less than 30 GiB free after swap setup." >&2
+            exit 1
+          fi
+          free -h
+          swapon --show
+
+      - name: Checkout build repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Install host dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils build-essential bison bc cpio curl file flex gawk git gnupg \
+            gzip libelf-dev libssl-dev lz4 python3 rsync unzip xz-utils \
+            zip zstd bzip2
+
+      - name: Verify official AOSP release mapping
+        shell: bash
+        run: python3 scripts/check_aosp_release.py
+
+      - name: Sync AOSP sources and clean setlocalversion
+        shell: bash
+        run: bash scripts/setup_sources.sh
+
+      - name: Apply KernelSU-Next, SUSFS, and Baseband-guard
+        shell: bash
+        run: bash scripts/apply_patches.sh
+
+      - name: Configure canonical gki_defconfig
+        shell: bash
+        run: bash scripts/configure_kconfig.sh
+
+      - name: Build GKI kernel with Kleaf ThinLTO
+        shell: bash
+        timeout-minutes: 300
+        run: |
+          set -euo pipefail
+          cd "$AOSP_DIR"
+          BUILD_NUMBER="$AOSP_BUILD_ID" tools/bazel run \
+            --config=fast \
+            --lto=thin \
+            --config=stamp \
+            --nokleaf_localversion \
+            //common:kernel_aarch64_dist \
+            -- --destdir=out/dist
+
+      - name: Verify Image and embedded configuration
+        shell: bash
+        run: bash scripts/verify_image.sh
+
+      - name: Package artifacts and build info
+        shell: bash
+        run: bash scripts/package_artifacts.sh
+
+      - name: Upload AnyKernel3 artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: AnyKernel3-houji-6.1.157-stage1
+          path: artifacts/AnyKernel3-houji-6.1.157-stage1.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload raw Image artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Image-houji-6.1.157-stage1
+          path: artifacts/Image
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build info artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: build-info-houji-6.1.157-stage1
+          path: artifacts/build_info.txt
+          if-no-files-found: error
+          retention-days: 30
