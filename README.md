@@ -77,7 +77,8 @@ BUILD_NUMBER=16012876 tools/bazel run \
   是由 `CONFIG_DEFAULT_BBR=y` 派生的无 prompt 项；二者不会留在 canonical
   defconfig 里，但会在最终 Image 的 `extract-ikconfig` 中强制核验。
 - BBR 依赖 `CONFIG_TCP_CONG_ADVANCED=y`，脚本会一并开启并保留
-  `CONFIG_TCP_CONG_CUBIC=y`。
+  `CONFIG_TCP_CONG_CUBIC=y`；同时关闭 `TCP_CONG_ADVANCED` 默认带入但不属于
+  本方案的 BIC、Westwood、H-TCP，避免生成 GKI `module_outs` 之外的模块。
 - Android 14 / 6.1.157 没有 `CONFIG_NETFILTER_XT_TARGET_TTL`。IPv4 TTL 与
   IPv6 HL 合并为 `CONFIG_NETFILTER_XT_TARGET_HL=y`，脚本和最终校验均以此为准。
 - 保留 Kleaf 默认的 `TRIM_NONLISTED_KMI`、`CONFIG_TRIM_UNUSED_KSYMS=y` 和
