@@ -88,8 +88,17 @@ enable_configs=(
     BBG
 )
 
+disable_configs=(
+    TCP_CONG_BIC
+    TCP_CONG_WESTWOOD
+    TCP_CONG_HTCP
+)
+
 for symbol in "${enable_configs[@]}"; do
     "$COMMON/scripts/config" --file "$config_file" --enable "$symbol"
+done
+for symbol in "${disable_configs[@]}"; do
+    "$COMMON/scripts/config" --file "$config_file" --disable "$symbol"
 done
 
 "$COMMON/scripts/config" --file "$config_file" --set-val IP_SET_MAX 256
