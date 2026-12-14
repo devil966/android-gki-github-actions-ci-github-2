@@ -3,6 +3,7 @@ set -euo pipefail
 
 AOSP_DIR="${AOSP_DIR:-$PWD/aosp}"
 AOSP_MANIFEST_URL="${AOSP_MANIFEST_URL:-https://android.googlesource.com/kernel/manifest}"
+AOSP_COMMON_URL="${AOSP_COMMON_URL:-https://android.googlesource.com/kernel/common}"
 AOSP_MANIFEST_BRANCH="${AOSP_MANIFEST_BRANCH:-common-android14-6.1-2025-12}"
 AOSP_TAG="${AOSP_TAG:-android14-6.1-2025-12_r29}"
 AOSP_COMMIT="${AOSP_COMMIT:-14047afecd8bfcb7685edf2d88bb65bbffa31f25}"
@@ -57,8 +58,8 @@ repo sync -c -j"$(nproc)" --force-sync --no-clone-bundle --no-tags
 popd >/dev/null
 
 if ! git -C "$COMMON" cat-file -e "${AOSP_COMMIT}^{commit}" 2>/dev/null; then
-    if ! git -C "$COMMON" fetch --depth=1 --no-tags origin "$AOSP_COMMIT"; then
-        git -C "$COMMON" fetch --depth=1 --no-tags origin "refs/tags/${AOSP_TAG}"
+    if ! git -C "$COMMON" fetch --depth=1 --no-tags "$AOSP_COMMON_URL" "$AOSP_COMMIT"; then
+        git -C "$COMMON" fetch --depth=1 --no-tags "$AOSP_COMMON_URL" "refs/tags/${AOSP_TAG}"
     fi
 fi
 git -C "$COMMON" checkout --detach "$AOSP_COMMIT"
