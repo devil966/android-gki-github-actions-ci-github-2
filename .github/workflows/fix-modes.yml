@@ -1,0 +1,28 @@
+name: Fix script executable modes
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fix-modes:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Mark scripts executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x scripts/*.sh scripts/check_aosp_release.py
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add scripts
+          if git diff --cached --quiet; then
+            echo "Scripts are already executable."
+            exit 0
+          fi
+          git commit -m "chore: mark scripts executable"
+          git push
