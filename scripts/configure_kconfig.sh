@@ -21,7 +21,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
-make -C "$COMMON" O="$tmp_dir" ARCH=arm64 gki_defconfig >/dev/null
+clang_version="$(
+    sed -n 's/^CLANG_VERSION=//p' "$COMMON/build.config.constants" | head -n1
+)"
+clang_bin="$AOSP_DIR/prebuilts/clang/host/linux-x86/clang-${clang_version}/bin"
+if [[ ! -x "$clang_bin/clang" ]]; then
+    clang_dir="$(
+        find "$AOSP_DIR/prebuilts/clang/host/linux-x86" \
+            -mindepth 1 -maxdepth 1 -type d -name 'clang-*' \
+            | sort -V | tail -n1
+    )"
+    clang_bin="$clang_dir/bin"
+fi
+[[ -x "$clang_bin/clang" ]] || die "AOSP prebuilt clang not found under $AOSP_DIR"
+export PATH="$clang_bin:$PATH"
+
+tool_args=(ARCH=arm64 LLVM=1)
+make -C "$COMMON" O="$tmp_dir" "${tool_args[@]}" gki_defconfig >/dev/null
 
 config_file="$tmp_dir/.config"
 [[ -f "$config_file" ]] || die "gki_defconfig did not produce a .config"
@@ -112,8 +128,8 @@ if grep -Eq '^[[:space:]]*config[[:space:]]+NETFILTER_XT_TARGET_TTL$' \
     ttl_note="CONFIG_NETFILTER_XT_TARGET_TTL and CONFIG_NETFILTER_XT_TARGET_HL are both enabled."
 fi
 
-make -C "$COMMON" O="$tmp_dir" ARCH=arm64 olddefconfig >/dev/null
-make -C "$COMMON" O="$tmp_dir" ARCH=arm64 savedefconfig >/dev/null
+make -C "$COMMON" O="$tmp_dir" "${tool_args[@]}" olddefconfig >/dev/null
+make -C "$COMMON" O="$tmp_dir" "${tool_args[@]}" savedefconfig >/dev/null
 
 for expected in \
     'CONFIG_BBG=y' \
@@ -122,10 +138,14 @@ for expected in \
     'CONFIG_DEFAULT_TCP_CONG="bbr"' \
     'CONFIG_IP_SET=y' \
     'CONFIG_NETFILTER_XT_SET=y' \
+    'CONFIG_KASAN_HW_TAGS=y' \
     'CONFIG_NETFILTER_XT_TARGET_HL=y'; do
     grep -Fqx "$expected" "$config_file" \
         || die "dependency resolution dropped $expected"
 done
+if grep -Fqx 'CONFIG_KASAN_GENERIC=y' "$config_file"; then
+    die "KASAN fell back to generic mode instead of hardware tags"
+fi
 grep -Fqx "CONFIG_LSM=\"$lsm_final\"" "$config_file" \
     || die "dependency resolution changed CONFIG_LSM"
 
