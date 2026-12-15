@@ -113,7 +113,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            binutils build-essential bison bc cpio curl file flex gawk git gnupg \
+            binutils build-essential bison bc cpio curl dwarves file flex gawk git gnupg \
             gzip libelf-dev libssl-dev lz4 python3 rsync unzip xz-utils \
             zip zstd bzip2
 
