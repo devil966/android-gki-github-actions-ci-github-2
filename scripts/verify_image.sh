@@ -69,6 +69,7 @@ assert_config_line() {
 required_lines=(
     'CONFIG_KPROBES=y'
     'CONFIG_OVERLAY_FS=y'
+    'CONFIG_KASAN_HW_TAGS=y'
     'CONFIG_KSU=y'
     'CONFIG_KSU_SUSFS=y'
     'CONFIG_KSU_SUSFS_SUS_PATH=y'
