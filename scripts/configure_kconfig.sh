@@ -35,6 +35,8 @@ if [[ ! -x "$clang_bin/clang" ]]; then
 fi
 [[ -x "$clang_bin/clang" ]] || die "AOSP prebuilt clang not found under $AOSP_DIR"
 export PATH="$clang_bin:$PATH"
+command -v pahole >/dev/null 2>&1 \
+    || die "pahole is required so BTF module options survive savedefconfig"
 
 tool_args=(ARCH=arm64 LLVM=1)
 make -C "$COMMON" O="$tmp_dir" "${tool_args[@]}" gki_defconfig >/dev/null
@@ -71,6 +73,8 @@ enable_configs=(
     KSU_SUSFS_SUS_MAP
     KPROBES
     OVERLAY_FS
+    DEBUG_INFO_BTF_MODULES
+    MODULE_ALLOW_BTF_MISMATCH
     TCP_CONG_ADVANCED
     TCP_CONG_BBR
     DEFAULT_BBR
@@ -139,6 +143,8 @@ for expected in \
     'CONFIG_IP_SET=y' \
     'CONFIG_NETFILTER_XT_SET=y' \
     'CONFIG_KASAN_HW_TAGS=y' \
+    'CONFIG_DEBUG_INFO_BTF_MODULES=y' \
+    'CONFIG_MODULE_ALLOW_BTF_MISMATCH=y' \
     'CONFIG_NETFILTER_XT_TARGET_HL=y'; do
     grep -Fqx "$expected" "$config_file" \
         || die "dependency resolution dropped $expected"
@@ -152,6 +158,8 @@ grep -Fqx "CONFIG_LSM=\"$lsm_final\"" "$config_file" \
 cp -f "$tmp_dir/defconfig" "$COMMON/arch/arm64/configs/gki_defconfig"
 grep -Fqx "CONFIG_LSM=\"$lsm_final\"" "$COMMON/arch/arm64/configs/gki_defconfig" \
     || die "CONFIG_LSM was not persisted in canonical gki_defconfig"
+grep -Fqx 'CONFIG_MODULE_ALLOW_BTF_MISMATCH=y' "$COMMON/arch/arm64/configs/gki_defconfig" \
+    || die "CONFIG_MODULE_ALLOW_BTF_MISMATCH was not persisted in canonical gki_defconfig"
 
 {
     printf '%s\n' "$lsm_before"
