@@ -123,6 +123,11 @@ for line in "${required_lines[@]}"; do
     assert_config_line "$line"
 done
 
+if grep -Fqx 'CONFIG_MODULE_SIG_PROTECT=y' "$config_out"; then
+    die "CONFIG_MODULE_SIG_PROTECT=y would reject stock system_dlkm modules (rfkill.ko: -EACCES)"
+fi
+echo "PASS config CONFIG_MODULE_SIG_PROTECT is not set" >> "$report_tmp"
+
 lsm_value="$(
     sed -n 's/^CONFIG_LSM="\(.*\)"$/\1/p' "$config_out" | tail -n1
 )"

@@ -80,6 +80,11 @@ BUILD_NUMBER=16012876 tools/bazel run \
   中允许 vendor 模块 BTF 与自编译 vmlinux 不一致的关键保护；脚本和最终
   Image 校验都会强制检查，避免 `savedefconfig` 静默丢弃后导致 vendor
   模块加载失败、卡在第一屏。
+- `CONFIG_MODULE_SIG_PROTECT` 必须关闭。它开启时，内核只信任本次构建密钥签名的
+  GKI 模块；原厂 `/system_dlkm` 模块由出厂密钥签名，会因“受保护导出符号”检查被
+  拒绝加载（`rfkill.ko: -EACCES`），进而导致 `cfg80211`、`btpower` 缺符号、
+  `cnd` 崩溃循环并卡在开机。关闭它不会修改任何 ABI 符号表，只是不再执行这项
+  跨构建的签名信任检查；脚本和最终 Image 校验都会断言其未被开启。
 - `CONFIG_BBG=y` 是 BBG Kconfig 的默认值，`CONFIG_DEFAULT_TCP_CONG="bbr"`
   是由 `CONFIG_DEFAULT_BBR=y` 派生的无 prompt 项；二者不会留在 canonical
   defconfig 里，但会在最终 Image 的 `extract-ikconfig` 中强制核验。

@@ -112,6 +112,7 @@ disable_configs=(
     TCP_CONG_BIC
     TCP_CONG_WESTWOOD
     TCP_CONG_HTCP
+    MODULE_SIG_PROTECT
 )
 
 for symbol in "${enable_configs[@]}"; do
@@ -152,6 +153,9 @@ done
 if grep -Fqx 'CONFIG_KASAN_GENERIC=y' "$config_file"; then
     die "KASAN fell back to generic mode instead of hardware tags"
 fi
+if grep -Fqx 'CONFIG_MODULE_SIG_PROTECT=y' "$config_file"; then
+    die "MODULE_SIG_PROTECT survived; stock system_dlkm modules would be rejected"
+fi
 grep -Fqx "CONFIG_LSM=\"$lsm_final\"" "$config_file" \
     || die "dependency resolution changed CONFIG_LSM"
 
@@ -160,6 +164,9 @@ grep -Fqx "CONFIG_LSM=\"$lsm_final\"" "$COMMON/arch/arm64/configs/gki_defconfig"
     || die "CONFIG_LSM was not persisted in canonical gki_defconfig"
 grep -Fqx 'CONFIG_MODULE_ALLOW_BTF_MISMATCH=y' "$COMMON/arch/arm64/configs/gki_defconfig" \
     || die "CONFIG_MODULE_ALLOW_BTF_MISMATCH was not persisted in canonical gki_defconfig"
+if grep -Fqx 'CONFIG_MODULE_SIG_PROTECT=y' "$COMMON/arch/arm64/configs/gki_defconfig"; then
+    die "MODULE_SIG_PROTECT was not disabled in canonical gki_defconfig"
+fi
 
 {
     printf '%s\n' "$lsm_before"

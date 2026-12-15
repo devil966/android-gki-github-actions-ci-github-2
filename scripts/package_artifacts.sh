@@ -204,7 +204,8 @@ fi
     echo
     echo "[Notes]"
     meta ttl_note
-    echo "SUSFS upstream recommends deleting abi_gki_protected_exports_* on GKI; this build intentionally keeps KMI protection unchanged."
+    echo "abi_gki_aarch64, protected_exports and protected_modules lists are left untouched; KMI symbol protection data is unchanged."
+    echo "CONFIG_MODULE_SIG_PROTECT is disabled so unsigned stock system_dlkm modules can load; without it rfkill.ko and friends fail with -EACCES."
     echo "Device boot/functionality is not verified by this cloud build."
 } > "$build_info_tmp"
 
