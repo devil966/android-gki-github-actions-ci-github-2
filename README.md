@@ -74,6 +74,12 @@ BUILD_NUMBER=16012876 tools/bazel run \
   `common/arch/arm64/configs/gki_defconfig`，因此保留 Kleaf 的严格
   `check_defconfig`。配置阶段固定使用仓库内 AOSP Clang（`LLVM=1`），
   避免宿主 GCC 误判 `ARM64_MTE` 并丢失 `CONFIG_KASAN_HW_TAGS`。
+- 配置阶段安装 `dwarves` 提供 `pahole`，并显式保留
+  `CONFIG_DEBUG_INFO_BTF_MODULES=y` 与
+  `CONFIG_MODULE_ALLOW_BTF_MISMATCH=y`。后者是原厂和 AOSP `gki_defconfig`
+  中允许 vendor 模块 BTF 与自编译 vmlinux 不一致的关键保护；脚本和最终
+  Image 校验都会强制检查，避免 `savedefconfig` 静默丢弃后导致 vendor
+  模块加载失败、卡在第一屏。
 - `CONFIG_BBG=y` 是 BBG Kconfig 的默认值，`CONFIG_DEFAULT_TCP_CONG="bbr"`
   是由 `CONFIG_DEFAULT_BBR=y` 派生的无 prompt 项；二者不会留在 canonical
   defconfig 里，但会在最终 Image 的 `extract-ikconfig` 中强制核验。
