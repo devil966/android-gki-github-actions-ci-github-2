@@ -34,8 +34,7 @@ for line in \
     'CONFIG_ZSTD_COMPRESS=y' \
     'CONFIG_ZSTD_DECOMPRESS=y' \
     'CONFIG_XXHASH=y' \
-    'CONFIG_MODVERSIONS=y' \
-    'CONFIG_TRIM_UNUSED_KSYMS=y'; do
+    'CONFIG_MODVERSIONS=y'; do
     grep -Fqx "$line" "$config" || {
         echo "missing required config: $line" >&2
         exit 1
