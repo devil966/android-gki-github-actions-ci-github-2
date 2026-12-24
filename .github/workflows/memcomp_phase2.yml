@@ -1,0 +1,270 @@
+name: Build Xiaomi 14 GKI 2.0 memcomp Phase 2
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Which build to run"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - baseline
+          - candidate
+
+permissions:
+  contents: read
+
+concurrency:
+  group: houji-memcomp-phase2
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      AOSP_DIR: ${{ github.workspace }}/aosp
+      ARTIFACT_DIR: ${{ github.workspace }}/artifacts
+      PATCH_DIR: ${{ github.workspace }}/memcomp-patches
+      AOSP_MANIFEST_BRANCH: common-android14-6.1-2025-12
+      AOSP_TAG: android14-6.1-2025-12_r29
+      AOSP_COMMIT: 14047afecd8bfcb7685edf2d88bb65bbffa31f25
+      AOSP_BUILD_ID: "16012876"
+      EXPECTED_KERNEL_VERSION: "6.1.157"
+      EXPECTED_KERNEL_RELEASE: "6.1.157-android14-11-g14047afecd8b-ab16012876"
+
+    steps:
+      - name: Prepare runner disk and swap
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /usr/local/share/boost /usr/share/swift \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/chromium \
+            /opt/google/chrome /opt/microsoft/msedge
+          sudo apt-get clean
+          sudo journalctl --vacuum-size=100M || true
+          if command -v docker >/dev/null 2>&1; then
+            sudo docker system prune -af --volumes || true
+          fi
+          mem_bytes=$(( $(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) * 1024 ))
+          swap_bytes="$(free -b | awk '/^Swap:/ { print $2 }')"
+          target_swap=$(( 8 * 1024 * 1024 * 1024 ))
+          if (( mem_bytes < 32 * 1024 * 1024 * 1024 && swap_bytes < target_swap )); then
+            need_mib=$(( (target_swap - swap_bytes + 1024 * 1024 - 1) / 1024 / 1024 ))
+            sudo fallocate -l "${need_mib}M" /swapfile-gki || \
+              sudo dd if=/dev/zero of=/swapfile-gki bs=1M count="$need_mib" status=none
+            sudo chmod 600 /swapfile-gki
+            sudo mkswap /swapfile-gki >/dev/null
+            sudo swapon /swapfile-gki
+          fi
+          free -h
+          swapon --show
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Install host dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils build-essential bison bc cpio curl dwarves file flex gawk git gnupg \
+            gzip libelf-dev libssl-dev lz4 python3 rsync unzip xz-utils \
+            zip zstd bzip2 qemu-system-x86 qemu-system-arm
+
+      - name: Verify official AOSP release mapping
+        shell: bash
+        run: python3 scripts/check_aosp_release.py
+
+      - name: Sync AOSP sources and clean setlocalversion
+        shell: bash
+        run: bash scripts/setup_sources.sh
+
+      - name: Build baseline kernel
+        if: ${{ inputs.mode == 'both' || inputs.mode == 'baseline' }}
+        shell: bash
+        timeout-minutes: 180
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/out/baseline"
+          cd "$AOSP_DIR"
+          BUILD_NUMBER="$AOSP_BUILD_ID" tools/bazel run \
+            --config=local --lto=none --config=stamp --nokleaf_localversion \
+            //common:kernel_aarch64_dist \
+            -- --destdir="$GITHUB_WORKSPACE/out/baseline/dist"
+          bash "$GITHUB_WORKSPACE/memcomp-ci/scripts/collect_artifacts.sh" \
+            "$GITHUB_WORKSPACE/out/baseline/dist" \
+            "$ARTIFACT_DIR/baseline"
+
+      - name: Build baseline ABI report
+        if: ${{ inputs.mode == 'both' || inputs.mode == 'baseline' }}
+        shell: bash
+        timeout-minutes: 90
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/out/baseline-abi"
+          cd "$AOSP_DIR"
+          BUILD_NUMBER="$AOSP_BUILD_ID" tools/bazel run \
+            --config=local --lto=none --config=stamp --nokleaf_localversion \
+            //common:kernel_aarch64_abi_dist \
+            -- --destdir="$GITHUB_WORKSPACE/out/baseline-abi"
+          cp -a "$GITHUB_WORKSPACE/out/baseline-abi" "$ARTIFACT_DIR/baseline-abi" || true
+
+      - name: Apply memcomp Phase 2 patches
+        if: ${{ inputs.mode == 'both' || inputs.mode == 'candidate' }}
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/memcomp-ci/scripts/apply_patches.sh"
+
+      - name: Canonicalize memcomp kernel config
+        if: ${{ inputs.mode == 'both' || inputs.mode == 'candidate' }}
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/memcomp-ci/scripts/configure_memcomp.sh"
+
+      - name: Build candidate kernel
+        if: ${{ inputs.mode == 'both' || inputs.mode == 'candidate' }}
+        shell: bash
+        timeout-minutes: 180
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/out/candidate"
+          cd "$AOSP_DIR"
+          BUILD_NUMBER="$AOSP_BUILD_ID" tools/bazel run \
+            --config=local --lto=none --config=stamp --nokleaf_localversion \
+            //common:kernel_aarch64_dist \
+            -- --destdir="$GITHUB_WORKSPACE/out/candidate/dist"
+          bash "$GITHUB_WORKSPACE/memcomp-ci/scripts/collect_artifacts.sh" \
+            "$GITHUB_WORKSPACE/out/candidate/dist" \
+            "$ARTIFACT_DIR/candidate"
+
+      - name: Build candidate ABI report
+        if: ${{ inputs.mode == 'both' || inputs.mode == 'candidate' }}
+        shell: bash
+        timeout-minutes: 90
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/out/candidate-abi"
+          cd "$AOSP_DIR"
+          BUILD_NUMBER="$AOSP_BUILD_ID" tools/bazel run \
+            --config=local --lto=none --config=stamp --nokleaf_localversion \
+            //common:kernel_aarch64_abi_dist \
+            -- --destdir="$GITHUB_WORKSPACE/out/candidate-abi" || echo "ABI_DIST_EXIT=$?"
+          cp -a "$GITHUB_WORKSPACE/out/candidate-abi" "$ARTIFACT_DIR/candidate-abi" || true
+
+      - name: Compare KMI symbols and vendor CRCs
+        if: ${{ inputs.mode == 'both' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACT_DIR/reports"
+          python3 "$GITHUB_WORKSPACE/memcomp-ci/scripts/compare_symvers.py" \
+            "$ARTIFACT_DIR/baseline/kernel_aarch64_Module.symvers" \
+            "$ARTIFACT_DIR/candidate/kernel_aarch64_Module.symvers" \
+            | tee "$ARTIFACT_DIR/reports/symvers.txt"
+
+      - name: Collect diagnostic files
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACT_DIR/reports"
+          cp -f "$AOSP_DIR/common/.config" "$ARTIFACT_DIR/reports/candidate-or-current.config" 2>/dev/null || true
+          git -C "$AOSP_DIR/common" status --short > "$ARTIFACT_DIR/reports/git-status.txt" 2>/dev/null || true
+          find "$GITHUB_WORKSPACE/out" -maxdepth 4 -type f -printf '%p\t%s\n' \
+            2>/dev/null | sort > "$ARTIFACT_DIR/reports/out-files.txt" || true
+
+      - name: Upload baseline and candidate
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: memcomp-phase2-artifacts
+          path: ${{ github.workspace }}/artifacts
+          if-no-files-found: warn
+          retention-days: 30
+
+  kunit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      AOSP_DIR: ${{ github.workspace }}
+      PATCH_DIR: ${{ github.workspace }}/memcomp-patches
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Install host dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio flex gcc git libelf-dev libssl-dev \
+            python3 qemu-system-x86 rsync unzip xz-utils zip zstd
+
+      - name: Clone exact common tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch android14-6.1-2025-12_r29 \
+            https://android.googlesource.com/kernel/common \
+            "$AOSP_DIR/common"
+          test "$(git -C "$AOSP_DIR/common" rev-parse HEAD)" = \
+            "14047afecd8bfcb7685edf2d88bb65bbffa31f25"
+          test "$(make -s -C "$AOSP_DIR/common" kernelversion)" = "6.1.157"
+
+      - name: Apply memcomp Phase 2 patches
+        shell: bash
+        run: bash memcomp-ci/scripts/apply_patches.sh
+
+      - name: Compile memcomp userspace selftest
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C "$AOSP_DIR/common/tools/testing/selftests/vm" \
+            OUTPUT="$AOSP_DIR/out/selftest" \
+            "$AOSP_DIR/out/selftest/memcomp_selftest"
+
+      - name: Run memcomp KUnit on x86_64 QEMU
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$AOSP_DIR/common"
+          python3 tools/testing/kunit/kunit.py run \
+            --arch=x86_64 \
+            --kunitconfig=mm/memcomp/tests/.kunitconfig \
+            --build_dir="$AOSP_DIR/out/kunit-x86_64" \
+            --jobs="$(nproc)" \
+            'memcomp*' 2>&1 | tee "$AOSP_DIR/kunit-x86_64.log"
+
+      - name: Collect KUnit results
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$AOSP_DIR/kunit-results"
+          cp -f "$AOSP_DIR/kunit-x86_64.log" "$AOSP_DIR/kunit-results/" 2>/dev/null || true
+          cp -f "$AOSP_DIR/common/.kunitconfig" "$AOSP_DIR/kunit-results/" 2>/dev/null || true
+          cp -f "$AOSP_DIR/common/out/kunit-x86_64/.config" "$AOSP_DIR/kunit-results/kunit.config" 2>/dev/null || true
+          find "$AOSP_DIR/common/out/kunit-x86_64" -maxdepth 2 -name '*.log' \
+            -exec cp -f {} "$AOSP_DIR/kunit-results/" \; 2>/dev/null || true
+          ls -l "$AOSP_DIR/kunit-results"
+
+      - name: Upload KUnit results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: memcomp-phase2-kunit
+          path: ${{ github.workspace }}/kunit-results
+          if-no-files-found: warn
+          retention-days: 30
