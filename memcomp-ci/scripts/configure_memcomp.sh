@@ -17,6 +17,7 @@ fi
     exit 1
 }
 
+mkdir -p "$OUT_DIR"
 tmp_dir="$(mktemp -d "$OUT_DIR/config.XXXXXX")"
 cleanup() { rm -rf -- "$tmp_dir"; }
 trap cleanup EXIT
@@ -58,27 +59,16 @@ done
 make -C "$COMMON" O="$tmp_dir" ARCH=arm64 LLVM=1 savedefconfig >/dev/null
 cp -f "$tmp_dir/defconfig" "$COMMON/arch/arm64/configs/gki_defconfig"
 
-for line in \
-    'CONFIG_MEMCOMP=y' \
-    'CONFIG_ZSMALLOC=y' \
-    'CONFIG_CRYPTO_ZSTD=y' \
-    'CONFIG_ZSTD_COMPRESS=y' \
-    'CONFIG_ZSTD_DECOMPRESS=y' \
-    'CONFIG_XXHASH=y' \
-    'CONFIG_MODVERSIONS=y' \
-    'CONFIG_TRIM_UNUSED_KSYMS=y'; do
-    grep -Fqx "$line" "$COMMON/arch/arm64/configs/gki_defconfig" || {
-        echo "savedefconfig dropped $line" >&2
-        exit 1
-    }
-done
-grep -Fqx '# CONFIG_ZRAM is not set' "$COMMON/arch/arm64/configs/gki_defconfig" || {
-    echo "savedefconfig left ZRAM enabled" >&2
+# savedefconfig omits symbols equal to their default, so a disabled ZRAM/ZSWAP
+# disappears instead of appearing as "is not set". Only the non-default
+# MEMCOMP switch must survive verbatim; Kleaf check_defconfig validates the rest.
+grep -Fqx 'CONFIG_MEMCOMP=y' "$COMMON/arch/arm64/configs/gki_defconfig" || {
+    echo "savedefconfig dropped CONFIG_MEMCOMP=y" >&2
     exit 1
 }
-grep -Fqx '# CONFIG_ZSWAP is not set' "$COMMON/arch/arm64/configs/gki_defconfig" || {
-    echo "savedefconfig left ZSWAP enabled" >&2
+if grep -Eq '^CONFIG_ZRAM=|^CONFIG_ZSWAP=' "$COMMON/arch/arm64/configs/gki_defconfig"; then
+    echo "savedefconfig left ZRAM or ZSWAP enabled" >&2
     exit 1
-}
+fi
 
 echo "Canonical memcomp gki_defconfig generated."

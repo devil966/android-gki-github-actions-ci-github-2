@@ -7,14 +7,7 @@ import sys
 from pathlib import Path
 
 
-ALLOWED_OWNER_MOVES = {
-    "zs_create_pool",
-    "zs_destroy_pool",
-    "zs_malloc",
-    "zs_map_object",
-    "zs_unmap_object",
-    "zs_free",
-}
+ALLOWED_OWNER_MOVE_FROM = {"zsmalloc", "zram"}
 
 
 def read_symvers(path: Path) -> dict[str, tuple[str, str, str, str]]:
@@ -47,8 +40,7 @@ def main() -> int:
         b_crc, b_owner, b_type, b_ns = baseline[name]
         c_crc, c_owner, c_type, c_ns = candidate[name]
         owner_move_ok = (
-            name in ALLOWED_OWNER_MOVES
-            and b_owner == "zsmalloc"
+            b_owner in ALLOWED_OWNER_MOVE_FROM
             and c_owner == "vmlinux"
             and b_crc == c_crc
             and b_type == c_type

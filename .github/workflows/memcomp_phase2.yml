@@ -1,6 +1,9 @@
 name: Build Xiaomi 14 GKI 2.0 memcomp Phase 2
 
 on:
+  push:
+    branches:
+      - memcomp-phase2
   workflow_dispatch:
     inputs:
       mode:
@@ -89,7 +92,7 @@ jobs:
         run: bash scripts/setup_sources.sh
 
       - name: Build baseline kernel
-        if: ${{ inputs.mode == 'both' || inputs.mode == 'baseline' }}
+        if: ${{ inputs.mode == '' || inputs.mode == 'both' || inputs.mode == 'baseline' }}
         shell: bash
         timeout-minutes: 180
         run: |
@@ -105,7 +108,7 @@ jobs:
             "$ARTIFACT_DIR/baseline"
 
       - name: Build baseline ABI report
-        if: ${{ inputs.mode == 'both' || inputs.mode == 'baseline' }}
+        if: ${{ inputs.mode == '' || inputs.mode == 'both' || inputs.mode == 'baseline' }}
         shell: bash
         timeout-minutes: 90
         run: |
@@ -119,17 +122,17 @@ jobs:
           cp -a "$GITHUB_WORKSPACE/out/baseline-abi" "$ARTIFACT_DIR/baseline-abi" || true
 
       - name: Apply memcomp Phase 2 patches
-        if: ${{ inputs.mode == 'both' || inputs.mode == 'candidate' }}
+        if: ${{ inputs.mode == '' || inputs.mode == 'both' || inputs.mode == 'candidate' }}
         shell: bash
         run: bash "$GITHUB_WORKSPACE/memcomp-ci/scripts/apply_patches.sh"
 
       - name: Canonicalize memcomp kernel config
-        if: ${{ inputs.mode == 'both' || inputs.mode == 'candidate' }}
+        if: ${{ inputs.mode == '' || inputs.mode == 'both' || inputs.mode == 'candidate' }}
         shell: bash
         run: bash "$GITHUB_WORKSPACE/memcomp-ci/scripts/configure_memcomp.sh"
 
       - name: Build candidate kernel
-        if: ${{ inputs.mode == 'both' || inputs.mode == 'candidate' }}
+        if: ${{ inputs.mode == '' || inputs.mode == 'both' || inputs.mode == 'candidate' }}
         shell: bash
         timeout-minutes: 180
         run: |
@@ -145,7 +148,7 @@ jobs:
             "$ARTIFACT_DIR/candidate"
 
       - name: Build candidate ABI report
-        if: ${{ inputs.mode == 'both' || inputs.mode == 'candidate' }}
+        if: ${{ inputs.mode == '' || inputs.mode == 'both' || inputs.mode == 'candidate' }}
         shell: bash
         timeout-minutes: 90
         continue-on-error: true
@@ -160,7 +163,7 @@ jobs:
           cp -a "$GITHUB_WORKSPACE/out/candidate-abi" "$ARTIFACT_DIR/candidate-abi" || true
 
       - name: Compare KMI symbols and vendor CRCs
-        if: ${{ inputs.mode == 'both' }}
+        if: ${{ inputs.mode == '' || inputs.mode == 'both' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -254,9 +257,9 @@ jobs:
           set -euo pipefail
           mkdir -p "$AOSP_DIR/kunit-results"
           cp -f "$AOSP_DIR/kunit-x86_64.log" "$AOSP_DIR/kunit-results/" 2>/dev/null || true
-          cp -f "$AOSP_DIR/common/.kunitconfig" "$AOSP_DIR/kunit-results/" 2>/dev/null || true
-          cp -f "$AOSP_DIR/common/out/kunit-x86_64/.config" "$AOSP_DIR/kunit-results/kunit.config" 2>/dev/null || true
-          find "$AOSP_DIR/common/out/kunit-x86_64" -maxdepth 2 -name '*.log' \
+          cp -f "$AOSP_DIR/out/kunit-x86_64/.kunitconfig" "$AOSP_DIR/kunit-results/" 2>/dev/null || true
+          cp -f "$AOSP_DIR/out/kunit-x86_64/.config" "$AOSP_DIR/kunit-results/kunit.config" 2>/dev/null || true
+          find "$AOSP_DIR/out/kunit-x86_64" -maxdepth 2 -name '*.log' \
             -exec cp -f {} "$AOSP_DIR/kunit-results/" \; 2>/dev/null || true
           ls -l "$AOSP_DIR/kunit-results"
 
