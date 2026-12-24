@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Codex <codex@localhost>
 Date: Sun, 20 Dec 2026 16:48:29 +0800
-Subject: [PATCH 05/15] mm: port memcomp synchronous core to Android 6.1
+Subject: [PATCH 05/17] mm: port memcomp synchronous core to Android 6.1
 
 ---
  .../admin-guide/kernel-parameters.txt         |   10 +

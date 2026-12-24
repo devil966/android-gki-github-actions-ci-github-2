@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Codex <codex@localhost>
 Date: Sun, 20 Dec 2026 16:48:15 +0800
-Subject: [PATCH 04/15] crypto: add built-in zstd contexts for memcomp
+Subject: [PATCH 04/17] crypto: add built-in zstd contexts for memcomp
 
 ---
  crypto/zstd.c                           | 59 +++++++++++++++++++++++++

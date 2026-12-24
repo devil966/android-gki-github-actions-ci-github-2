@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Codex <codex@localhost>
 Date: Sun, 20 Dec 2026 16:55:27 +0800
-Subject: [PATCH 12/15] mm/memcomp: drop orphan swapoff yield test
+Subject: [PATCH 12/17] mm/memcomp: drop orphan swapoff yield test
 
 ---
  mm/memcomp/tests/lifecycle_suite.h    |   2 -

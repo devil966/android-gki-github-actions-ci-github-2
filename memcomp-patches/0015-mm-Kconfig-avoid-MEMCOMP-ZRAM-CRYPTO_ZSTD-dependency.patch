@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Codex <codex@localhost>
 Date: Thu, 24 Dec 2026 22:08:32 +0800
-Subject: [PATCH 15/15] mm: Kconfig avoid MEMCOMP/ZRAM/CRYPTO_ZSTD dependency
+Subject: [PATCH 15/17] mm: Kconfig avoid MEMCOMP/ZRAM/CRYPTO_ZSTD dependency
  cycle
 
 ---
