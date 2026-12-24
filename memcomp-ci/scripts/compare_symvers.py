@@ -7,7 +7,8 @@ import sys
 from pathlib import Path
 
 
-ALLOWED_OWNER_MOVE_FROM = {"zsmalloc", "zram"}
+# Module.symvers may record either the module name or its source path as owner.
+ALLOWED_OWNER_MOVE_FROM = {"zsmalloc", "zram", "mm/zsmalloc", "mm/zram"}
 
 
 def read_symvers(path: Path) -> dict[str, tuple[str, str, str, str]]:
