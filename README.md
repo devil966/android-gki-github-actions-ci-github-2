@@ -12,6 +12,27 @@
 > 这不是生产级内核，也没有做长期内存压力和性能对比。刷错设备、槽位或
 > 固件版本可能导致无法开机；请先备份原厂 `boot_b` 与 `vendor_boot_b`。
 
+## 成品下载
+
+可直接刷入的最终成品放在
+[GitHub Releases](https://github.com/devil966/android-gki-github-actions-ci-github-2/releases)：
+
+- `boot_b_memcomp.img`：已写入 `module_blacklist=zram,zsmalloc` 的 boot
+  镜像
+- `vendor_boot_b_memcomp.img`：已移除 zram/zsmalloc 模块并重写加载表的
+  vendor_boot 镜像
+- `Image`：Candidate 原始内核 Image
+- `memcomp_selftest`：AArch64 静态自检程序
+- `SHA256SUMS.txt`：以上文件的校验和
+- `houji-memcomp-v0.1.0-preview.1.zip`：完整打包版本
+
+完整发布说明见 [`docs/RELEASE_NOTES.md`](docs/RELEASE_NOTES.md)。
+
+当前成品只适用于 Xiaomi 14（`houji`）、Android 14 /
+`OS4.0.2.0.XNCCN` / build `16012876`。其中 boot/vendor_boot 是基于原厂镜像
+修改得到的，包含原厂厂商二进制内容；请只在你自己的同版本设备上用于测试，
+不要跨固件或跨 OTA 使用。
+
 ## 已验证结果
 
 2026-12-25 的最新 CI 运行：
@@ -91,10 +112,13 @@ artifact: memcomp-phase2-kunit
 
 ## 设备安装
 
-本项目不发布包含厂商二进制内容或用户设备密钥的
-`boot_b_memcomp.img` / `vendor_boot_b_memcomp.img`。请从自己的同版本
-固件中提取原厂 `boot_b` 与 `vendor_boot_b`，用 Candidate `Image` 在本地
-重打包。
+如果设备恰好是上述系统/build，可以直接下载 Release 中的
+`boot_b_memcomp.img` 与 `vendor_boot_b_memcomp.img`，先用
+`SHA256SUMS.txt` 校验，再按安装文档刷入。
+
+如果固件版本不同，请从自己的同版本固件中提取原厂 `boot_b` 与
+`vendor_boot_b`，用 Candidate `Image` 在本地重打包；仓库中的
+`tools/boot_tool.py` 与 `tools/verify_images.py` 可以完成这一步。
 
 完整步骤、校验命令和回滚流程见
 [`docs/HOUJI_INSTALL.md`](docs/HOUJI_INSTALL.md)。核心要求：

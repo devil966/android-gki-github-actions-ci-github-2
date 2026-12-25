@@ -17,6 +17,26 @@ KMI:         android14-11
 
 不要将此流程用于其他机型、KMI、OTA build 或未确认的槽位。
 
+## 直接使用 Release 成品（仅限同版本固件）
+
+[GitHub Releases](https://github.com/devil966/android-gki-github-actions-ci-github-2/releases)
+提供本次真机验证对应的成品资产：
+
+- `boot_b_memcomp.img`
+- `vendor_boot_b_memcomp.img`
+- `Image`
+- `memcomp_selftest`
+- `SHA256SUMS.txt`
+- `houji-memcomp-v0.1.0-preview.1.zip`
+
+只有系统为 `OS4.0.2.0.XNCCN`、build 为 `16012876`、当前槽为 `b` 时才能
+直接使用这两个分区镜像。下载后先核对 `SHA256SUMS.txt`。仍需先按第 1 节备份
+自己的原厂 `boot_b` / `vendor_boot_b`，然后跳过第 2–3 节，直接从第 4 节
+开始。
+
+固件版本不一致时不要使用 Release 里的分区镜像，应按第 1–3 节从自己的原厂
+镜像重新生成。
+
 ## 1. 准备原厂镜像
 
 从**同版本**完整固件中提取以下两个文件，并保留只读备份：
@@ -24,8 +44,9 @@ KMI:         android14-11
 - `boot_b_stock.img`
 - `vendor_boot_b_stock.img`
 
-这些文件包含厂商二进制和签名信息，不应上传到公开仓库。本文后续命令假设它们
-位于 `stock/` 目录。
+这些原厂备份包含厂商二进制和签名信息，不应上传到公开仓库。Release 中的
+boot/vendor_boot 也是基于同版本原厂镜像修改得到的，只应配合对应固件用于个人
+测试。本文后续命令假设原厂备份位于 `stock/` 目录。
 
 同时在手机上保留可以恢复原厂状态的完整系统备份，并确认 bootloader 已解锁。
 不要依据 `ro.boot.verifiedbootstate` 判断解锁状态，部分模块会伪造该属性；应以

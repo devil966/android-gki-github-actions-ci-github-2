@@ -76,13 +76,20 @@ ok 3 refault pagemap: all pages present, not swapped
 - 稳定性：启动 ID 在 uptime 104 秒到 314 秒间保持不变，crash buffer 0 行，
   `cnd` 与 `system_server` 正常。
 
-【项目地址】
+【项目地址与成品】
 
-GitHub：https://github.com/devil966/android-gki-github-actions-ci-github-2/tree/memcomp-phase2
+GitHub：https://github.com/devil966/android-gki-github-actions-ci-github-2
+
+成品下载：https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/latest
 
 仓库包含 17 个补丁、Actions 工作流、KMI/CRC 比对脚本、boot/vendor_boot
-重打包与校验工具、完整安装/回滚文档，以及这次验证的原始记录。仓库不包含
-原厂固件或厂商二进制镜像，需要从自己的同版本固件中提取。
+重打包与校验工具、完整安装/回滚文档，以及这次验证的原始记录。Release 中
+提供 `boot_b_memcomp.img`、`vendor_boot_b_memcomp.img`、`Image`、
+`memcomp_selftest`、`SHA256SUMS.txt` 和完整 zip 包。
+
+成品只适用于 Xiaomi 14 / Android 14 / `OS4.0.2.0.XNCCN` / build
+`16012876`；boot/vendor_boot 基于该版本原厂镜像修改，请先校验 SHA-256 并
+备份自己的原厂分区。其他固件版本请从自己的原厂镜像重新生成。
 
 【目前还不能证明什么】
 
@@ -103,15 +110,13 @@ GitHub：https://github.com/devil966/android-gki-github-actions-ci-github-2/tree
 真机 pageout/refault 通过，观测到 256 个 memcomp PTE（type 27）。
 
 目前是开发者预览：只测了一台 houji / OS4.0.2.0.XNCCN / build 16012876，
-还没做长期压力和与 zram 的性能对照。项目和补丁已放 GitHub：
-https://github.com/devil966/android-gki-github-actions-ci-github-2/tree/memcomp-phase2
+还没做长期压力和与 zram 的性能对照。项目、补丁和成品已放 GitHub：
+https://github.com/devil966/android-gki-github-actions-ci-github-2
 
 memcomp 原作者：https://github.com/nakixii/memcomp
 
 ## 发布前检查
 
-1. 将 GitHub 仓库设置为公开，或用新建的公开仓库地址替换正文和短版中的链接。
-2. 确认 README 在公开页面能打开，Actions 与文档链接可访问。
-3. 不要附带包含原厂 `boot` / `vendor_boot` 的压缩包；它们含厂商二进制内容。
-4. 不要把个人日志、设备序列号、账户信息打包上传。
-5. 在帖子开头保留“开发者预览、仅验证单一固件、刷机前备份”的提示。
+1. 确认 GitHub 仓库与 Releases 页面在未登录浏览器中也能访问。
+2. 不要把个人的原厂备份、日志、设备序列号或账户信息打包上传。
+3. 在帖子开头保留“开发者预览、仅验证单一固件、刷机前备份”的提示。
