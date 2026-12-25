@@ -80,7 +80,7 @@ ok 3 refault pagemap: all pages present, not swapped
 
 GitHub：https://github.com/devil966/android-gki-github-actions-ci-github-2
 
-成品下载：https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/latest
+成品下载：https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.1.0-preview.1
 
 仓库包含 17 个补丁、Actions 工作流、KMI/CRC 比对脚本、boot/vendor_boot
 重打包与校验工具、完整安装/回滚文档，以及这次验证的原始记录。Release 中
