@@ -26,6 +26,14 @@ export PATH="$clang_bin:$PATH"
 make -C "$COMMON" O="$tmp_dir" ARCH=arm64 LLVM=1 gki_defconfig >/dev/null
 make -C "$COMMON" O="$tmp_dir" ARCH=arm64 LLVM=1 olddefconfig >/dev/null
 
+# The stock system_dlkm modules are signed with an OEM key this build cannot
+# reproduce. Keeping GKI symbol protection on makes them fail signature
+# verification and then reject every module that exports a protected symbol
+# (rfkill first), which leaves wifi/bluetooth unloadable and the device stuck
+# on the boot animation. MODULE_SIG and MODVERSIONS both stay enabled.
+"$COMMON/scripts/config" --file "$tmp_dir/.config" --disable MODULE_SIG_PROTECT
+make -C "$COMMON" O="$tmp_dir" ARCH=arm64 LLVM=1 olddefconfig >/dev/null
+
 config="$tmp_dir/.config"
 for line in \
     'CONFIG_MEMCOMP=y' \
@@ -34,6 +42,7 @@ for line in \
     'CONFIG_ZSTD_COMPRESS=y' \
     'CONFIG_ZSTD_DECOMPRESS=y' \
     'CONFIG_XXHASH=y' \
+    'CONFIG_MODULE_SIG=y' \
     'CONFIG_MODVERSIONS=y'; do
     grep -Fqx "$line" "$config" || {
         echo "missing required config: $line" >&2
@@ -67,6 +76,14 @@ grep -Fqx 'CONFIG_MEMCOMP=y' "$COMMON/arch/arm64/configs/gki_defconfig" || {
 }
 if grep -Eq '^CONFIG_ZRAM=|^CONFIG_ZSWAP=' "$COMMON/arch/arm64/configs/gki_defconfig"; then
     echo "savedefconfig left ZRAM or ZSWAP enabled" >&2
+    exit 1
+fi
+
+# Keep GKI module protection off: the stock system_dlkm modules are signed with
+# an OEM key this build cannot reproduce, so any module that exports a protected
+# symbol (rfkill first) is rejected with -EACCES and wifi/bluetooth never load.
+if grep -Fqx 'CONFIG_MODULE_SIG_PROTECT=y' "$COMMON/arch/arm64/configs/gki_defconfig"; then
+    echo "savedefconfig re-enabled MODULE_SIG_PROTECT" >&2
     exit 1
 fi
 
