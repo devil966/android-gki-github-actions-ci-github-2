@@ -4,6 +4,11 @@ on:
   push:
     branches:
       - memcomp-phase2
+    paths-ignore:
+      - README.md
+      - docs/**
+      - tools/**
+      - .gitignore
   workflow_dispatch:
     inputs:
       mode:
