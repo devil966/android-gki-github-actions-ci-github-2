@@ -32,6 +32,13 @@ make -C "$COMMON" O="$tmp_dir" ARCH=arm64 LLVM=1 olddefconfig >/dev/null
 # (rfkill first), which leaves wifi/bluetooth unloadable and the device stuck
 # on the boot animation. MODULE_SIG and MODVERSIONS both stay enabled.
 "$COMMON/scripts/config" --file "$tmp_dir/.config" --disable MODULE_SIG_PROTECT
+for symbol in TCP_CONG_ADVANCED TCP_CONG_BBR TCP_CONG_CUBIC NET_SCH_FQ; do
+    "$COMMON/scripts/config" --file "$tmp_dir/.config" --enable "$symbol"
+done
+for symbol in DEFAULT_BBR TCP_CONG_BIC TCP_CONG_WESTWOOD TCP_CONG_HTCP; do
+    "$COMMON/scripts/config" --file "$tmp_dir/.config" --disable "$symbol"
+done
+"$COMMON/scripts/config" --file "$tmp_dir/.config" --enable DEFAULT_CUBIC
 make -C "$COMMON" O="$tmp_dir" ARCH=arm64 LLVM=1 olddefconfig >/dev/null
 
 config="$tmp_dir/.config"
@@ -42,6 +49,12 @@ for line in \
     'CONFIG_ZSTD_COMPRESS=y' \
     'CONFIG_ZSTD_DECOMPRESS=y' \
     'CONFIG_XXHASH=y' \
+    'CONFIG_TCP_CONG_ADVANCED=y' \
+    'CONFIG_TCP_CONG_BBR=y' \
+    'CONFIG_TCP_CONG_CUBIC=y' \
+    'CONFIG_DEFAULT_CUBIC=y' \
+    'CONFIG_DEFAULT_TCP_CONG="cubic"' \
+    'CONFIG_NET_SCH_FQ=y' \
     'CONFIG_MODULE_SIG=y' \
     'CONFIG_MODVERSIONS=y'; do
     grep -Fqx "$line" "$config" || {
@@ -49,6 +62,10 @@ for line in \
         exit 1
     }
 done
+grep -Fqx '# CONFIG_DEFAULT_BBR is not set' "$config" || {
+    echo "BBR unexpectedly became the default congestion control" >&2
+    exit 1
+}
 grep -Fqx '# CONFIG_ZRAM is not set' "$config" || {
     echo "ZRAM is still enabled" >&2
     exit 1

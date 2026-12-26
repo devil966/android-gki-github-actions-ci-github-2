@@ -25,7 +25,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: houji-memcomp-phase2
+  group: houji-memcomp-phase2-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
