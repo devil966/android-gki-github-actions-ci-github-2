@@ -25,7 +25,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: houji-memcomp-phase2
+  group: houji-memcomp-phase2-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -105,7 +105,7 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/out/baseline"
           cd "$AOSP_DIR"
           BUILD_NUMBER="$AOSP_BUILD_ID" tools/bazel run \
-            --config=local --lto=none --config=stamp --nokleaf_localversion \
+            --config=local --lto=thin --config=stamp --nokleaf_localversion \
             //common:kernel_aarch64_dist \
             -- --destdir="$GITHUB_WORKSPACE/out/baseline/dist"
           bash "$GITHUB_WORKSPACE/memcomp-ci/scripts/collect_artifacts.sh" \
@@ -121,7 +121,7 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/out/baseline-abi"
           cd "$AOSP_DIR"
           BUILD_NUMBER="$AOSP_BUILD_ID" tools/bazel run \
-            --config=local --lto=none --config=stamp --nokleaf_localversion \
+            --config=local --lto=thin --config=stamp --nokleaf_localversion \
             //common:kernel_aarch64_abi_dist \
             -- --destdir="$GITHUB_WORKSPACE/out/baseline-abi"
           cp -a "$GITHUB_WORKSPACE/out/baseline-abi" "$ARTIFACT_DIR/baseline-abi" || true
@@ -145,7 +145,7 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/out/candidate"
           cd "$AOSP_DIR"
           BUILD_NUMBER="$AOSP_BUILD_ID" tools/bazel run \
-            --config=local --lto=none --config=stamp --nokleaf_localversion \
+            --config=local --lto=thin --config=stamp --nokleaf_localversion \
             //common:kernel_aarch64_dist \
             -- --destdir="$GITHUB_WORKSPACE/out/candidate/dist"
           bash "$GITHUB_WORKSPACE/memcomp-ci/scripts/collect_artifacts.sh" \
@@ -162,7 +162,7 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/out/candidate-abi"
           cd "$AOSP_DIR"
           BUILD_NUMBER="$AOSP_BUILD_ID" tools/bazel run \
-            --config=local --lto=none --config=stamp --nokleaf_localversion \
+            --config=local --lto=thin --config=stamp --nokleaf_localversion \
             //common:kernel_aarch64_abi_dist \
             -- --destdir="$GITHUB_WORKSPACE/out/candidate-abi" || echo "ABI_DIST_EXIT=$?"
           cp -a "$GITHUB_WORKSPACE/out/candidate-abi" "$ARTIFACT_DIR/candidate-abi" || true
