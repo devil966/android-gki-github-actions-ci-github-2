@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 26 Dec 2026 17:53:00 +0800
+Subject: [PATCH 18/18] kunit: enable MGLRU coverage
+
+---
+ mm/memcomp/tests/.kunitconfig | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/mm/memcomp/tests/.kunitconfig b/mm/memcomp/tests/.kunitconfig
+index 4bef07fc9bfa3b78f6497bb214f5439a0f29bc10..67e1572a7b4d09786354b0628aaabbcf4fa88416 100644
+--- a/mm/memcomp/tests/.kunitconfig
++++ b/mm/memcomp/tests/.kunitconfig
+@@ -16,3 +16,5 @@ CONFIG_MEMCG=y
+ CONFIG_KSM=y
+ # shmem_fallocate() is compiled only under CONFIG_TMPFS.
+ CONFIG_TMPFS=y
++CONFIG_LRU_GEN=y
++CONFIG_LRU_GEN_ENABLED=y
+-- 
+2.43.0
