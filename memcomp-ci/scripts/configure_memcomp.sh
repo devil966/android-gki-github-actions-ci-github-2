@@ -38,6 +38,7 @@ config="$tmp_dir/.config"
 for line in \
     'CONFIG_MEMCOMP=y' \
     'CONFIG_ZSMALLOC=y' \
+    'CONFIG_CRYPTO_LZ4KD=y' \
     'CONFIG_CRYPTO_ZSTD=y' \
     'CONFIG_ZSTD_COMPRESS=y' \
     'CONFIG_ZSTD_DECOMPRESS=y' \
@@ -72,6 +73,10 @@ cp -f "$tmp_dir/defconfig" "$COMMON/arch/arm64/configs/gki_defconfig"
 # MEMCOMP switch must survive verbatim; Kleaf check_defconfig validates the rest.
 grep -Fqx 'CONFIG_MEMCOMP=y' "$COMMON/arch/arm64/configs/gki_defconfig" || {
     echo "savedefconfig dropped CONFIG_MEMCOMP=y" >&2
+    exit 1
+}
+grep -Fqx 'CONFIG_CRYPTO_LZ4KD=y' "$COMMON/arch/arm64/configs/gki_defconfig" || {
+    echo "savedefconfig dropped CONFIG_CRYPTO_LZ4KD=y" >&2
     exit 1
 }
 if grep -Eq '^CONFIG_ZRAM=|^CONFIG_ZSWAP=' "$COMMON/arch/arm64/configs/gki_defconfig"; then
