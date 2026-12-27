@@ -1,7 +1,7 @@
 diff --git a/mm/memcomp/sddc.h b/mm/memcomp/sddc.h
 old mode 100644
 new mode 100755
-index e7222a269b3695028cf846efeb51adb5d56c101d..dce8078a4eae1b4fe065662bf11785edd35bb019
+index e7222a269b3695028cf846efeb51adb5d56c101d..7ccaffca8f5f2ad4605c5461ae11b5af0f89547a
 --- a/mm/memcomp/sddc.h
 +++ b/mm/memcomp/sddc.h
 @@ -4,17 +4,21 @@
@@ -1041,7 +1041,7 @@ index e7222a269b3695028cf846efeb51adb5d56c101d..dce8078a4eae1b4fe065662bf11785ed
  	if (memcomp_sddc_page_checksum(page) != child->hdr.csum32)
  		goto proof_fail;
  	return 0;
-@@ -920,24 +521,838 @@ static int memcomp_sddc_write_page(unsigned long word,
+@@ -920,24 +521,839 @@ static int memcomp_sddc_write_page(unsigned long word,
  	return memcomp_sddc_decompress_page(word, expected_len, dst);
  }
  
@@ -1627,6 +1627,7 @@ index e7222a269b3695028cf846efeb51adb5d56c101d..dce8078a4eae1b4fe065662bf11785ed
 +						   tail_hash, false);
 +			atomic64_inc(&memcomp_sddc_indexed);
 +		}
++	}
 +	return 0;
 +
 +commit:
@@ -1892,7 +1893,7 @@ index e7222a269b3695028cf846efeb51adb5d56c101d..dce8078a4eae1b4fe065662bf11785ed
  	decomp->window = NULL;
  }
  
-@@ -947,10 +1362,22 @@ static void memcomp_sddc_free_resources(void)
+@@ -947,10 +1363,22 @@ static void memcomp_sddc_free_resources(void)
  
  	for_each_possible_cpu(cpu)
  		memcomp_sddc_free_scratch_cpu(cpu);
@@ -1917,7 +1918,7 @@ index e7222a269b3695028cf846efeb51adb5d56c101d..dce8078a4eae1b4fe065662bf11785ed
  	if (memcomp_sddc_base_cache)
  		kmem_cache_destroy(memcomp_sddc_base_cache);
  	if (memcomp_sddc_child_cache)
-@@ -961,7 +1388,6 @@ static void memcomp_sddc_free_resources(void)
+@@ -961,7 +1389,6 @@ static void memcomp_sddc_free_resources(void)
  
  static int memcomp_sddc_init_once(void)
  {
@@ -1925,7 +1926,7 @@ index e7222a269b3695028cf846efeb51adb5d56c101d..dce8078a4eae1b4fe065662bf11785ed
  	struct memcomp_sddc_decomp_ctx *decomp;
  	unsigned int state_bytes;
  	int cpu, ret = -ENOMEM;
-@@ -976,47 +1402,48 @@ static int memcomp_sddc_init_once(void)
+@@ -976,47 +1403,48 @@ static int memcomp_sddc_init_once(void)
  		return 0;
  	}
  	memcomp_sddc_base_cache = kmem_cache_create(
@@ -2003,7 +2004,7 @@ index e7222a269b3695028cf846efeb51adb5d56c101d..dce8078a4eae1b4fe065662bf11785ed
  			sizeof(struct memcomp_sddc_index_slot) >> 10,
  		sizeof(struct memcomp_sddc_base),
  		sizeof(struct memcomp_sddc_child));
-@@ -1029,7 +1456,79 @@ err:
+@@ -1029,7 +1457,79 @@ err:
  
  static void memcomp_sddc_set_enabled(bool enabled)
  {
@@ -2083,7 +2084,7 @@ index e7222a269b3695028cf846efeb51adb5d56c101d..dce8078a4eae1b4fe065662bf11785ed
  }
  
  static ssize_t memcomp_sddc_show(struct kobject *kobj,
-@@ -1038,36 +1537,50 @@ static ssize_t memcomp_sddc_show(struct kobject *kobj,
+@@ -1038,36 +1538,50 @@ static ssize_t memcomp_sddc_show(struct kobject *kobj,
  	return sysfs_emit(
  		buf,
  		"enabled %d\n"
@@ -2141,7 +2142,7 @@ index e7222a269b3695028cf846efeb51adb5d56c101d..dce8078a4eae1b4fe065662bf11785ed
  			sizeof(struct memcomp_sddc_index_slot));
  }
  
-@@ -1092,34 +1605,6 @@ static ssize_t memcomp_sddc_store(struct kobject *kobj,
+@@ -1092,34 +1606,6 @@ static ssize_t memcomp_sddc_store(struct kobject *kobj,
  	return count;
  }
  
