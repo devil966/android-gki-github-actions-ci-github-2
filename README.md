@@ -2,7 +2,7 @@
 
 [![Build Xiaomi 14 GKI 6.1 memcomp](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/workflows/memcomp_phase2.yml/badge.svg?branch=main)](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/workflows/memcomp_phase2.yml)
 
-把 [`nakixii/memcomp`](https://github.com/nakixii/memcomp) 的同步内存压缩换出后端移植到小米 14（`houji`）的 Android 14 GKI 6.1.157 内核，并在此之上加入内置 `LZ4KD` / `LZ4KDS`（带 SDDC v2 重复页去重与增量压缩）、默认 BBR、MGLRU 优化以及来自 Linux 7.3 内核的三批安全性能回移补丁。
+把 [`nakixii/memcomp`](https://github.com/nakixii/memcomp) 的同步内存压缩换出后端移植到小米 14（`houji`）的 Android 14 GKI 6.1.157 内核，并在此之上加入内置 `LZ4KD` / `LZ4KDS`（带 SDDC v2 重复页去重与增量压缩）、默认 BBR、MGLRU 优化，以及来自 Linux 7.3 内核的三批安全性能回移补丁和一项 `0028` 代码页保护修正补丁。
 
 - 基线：AOSP Common Kernel `android14-6.1-2025-12_r29`，提交 `14047afecd8bfcb7685edf2d88bb65bbffa31f25`，KMI `android14-11`，build `16012876`。
 - 内核版本字符串：`6.1.157-android14-11-g14047afecd8b-ab16012876`（与原厂一致，无末尾 `+`）。
@@ -23,6 +23,8 @@
 
 完整发布说明见 [`docs/RELEASE_NOTES.md`](docs/RELEASE_NOTES.md)。
 
+最新稳定预览为 `v0.3.1-preview.1`（含 `0028` 修复，准备中/发布时更新）：[`v0.3.1-preview.1`](https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.3.1-preview.1)；[`v0.3.0-preview.1`](https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.3.0-preview.1) 为首批 7.3 回移版本。
+
 ## 已内置功能
 
 ### 内存压缩与去重（memcomp）
@@ -34,7 +36,7 @@
 - 内置 `CONFIG_TCP_CONG_BBR=y`，默认拥塞控制为 `bbr`；保留 `CONFIG_NET_SCH_FQ=y`。内核编译默认 `default_qdisc` 保持原厂默认 `pfifo_fast`；仓库附带 `tools/95_memcomp_tune.sh` 开机脚本，可在开机后自动设置 `bbr`、`fq` 和 MGLRU（见安装文档第 10 节）。
 
 ### Linux 7.3（及一项标注的 7.4）安全回移补丁
-全部满足 KMI 8811 符号零差异（`missing 0 / added 0 / changed 0`）和 `module_layout` / `zs_*` CRC 完全不变：
+已核对的前三批满足 KMI 8811 符号零差异（`missing 0 / added 0 / changed 0`）和 `module_layout` / `zs_*` CRC 完全不变；`0028` 同样不触碰导出符号，其官方 CI（run [`52492906590`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52492906590)）结果：`{{CI_STATUS_PLACEHOLDER}}`。
 
 - 第一批（`0023`）：MGLRU 可执行代码页优先保护、MGLRU 不可回收页回收路径修复（`b64727d264`、`0ee06ee38a`、`f7e698e326` 等价逻辑）；zsmalloc `zs_free()` 物理页在 `pool->lock` 外归还（6.1 安全适配）。
 - 第二批（`0024`–`0026`）：
@@ -49,6 +51,7 @@
   - `filemap_get_read_batch()` 减少多余 XArray 迭代（`e1c345582c97`）
   - swap 预读去掉多余 `lru_add_drain()`（`a4519e5b648a`）
   - F2FS GC 阶段间定期下发 I/O plug（`7ec199117c32`）与 extent 缓存回收避免冗余扫描（`7173538c41d6`）
+- 第四批 / 修正补丁（`0028`）：修复 6.1 上 MGLRU 代码页保护“半生效”——隔离阶段保留已映射文件页的 `PG_referenced`，让首次使用的可执行文件页在回收决策阶段真正获得一次保护宽限（附 2 个专项 KUnit 用例）。
 
 ### 关键配置取舍
 - 保留 `CONFIG_MODULE_SIG=y` 与 `CONFIG_MODVERSIONS=y`，但必须关闭 `CONFIG_MODULE_SIG_PROTECT`：自编译内核无法匹配原厂 `system_dlkm` 模块的签名密钥，开启 `MODULE_SIG_PROTECT` 会导致 `rfkill.ko` 等原厂模块拒绝加载并卡死在开机阶段。
@@ -59,7 +62,7 @@
 
 ```text
 .github/workflows/memcomp_phase2.yml   CI：baseline/candidate、KUnit、KMI/CRC 校验
-memcomp-patches/                      按文件名排序应用的 0001–0027 个 ACK 6.1 移植补丁
+memcomp-patches/                      按文件名排序应用的 0001–0028（共 28 个补丁）ACK 6.1 移植
 memcomp-ci/scripts/                   打补丁、规范化配置、收集产物、KMI/CRC 比对
 tools/                                boot/vendor_boot 重打包、镜像校验、IKCONFIG 提取、95_memcomp_tune.sh 开机脚本
 docs/                                 安装、验证、发布记录与酷安文案
