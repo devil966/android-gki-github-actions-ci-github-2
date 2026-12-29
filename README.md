@@ -23,7 +23,7 @@
 
 完整发布说明见 [`docs/RELEASE_NOTES.md`](docs/RELEASE_NOTES.md)。
 
-最新稳定预览为 `v0.3.1-preview.1`（含 `0028` 修复，准备中/发布时更新）：[`v0.3.1-preview.1`](https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.3.1-preview.1)；[`v0.3.0-preview.1`](https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.3.0-preview.1) 为首批 7.3 回移版本。
+最新稳定预览为 `v0.3.1-preview.1`（含 `0028` 修复，正式 CI 全绿并发布）：[`v0.3.1-preview.1`](https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.3.1-preview.1)；[`v0.3.0-preview.1`](https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.3.0-preview.1) 为首批 7.3 回移版本。
 
 ## 已内置功能
 
@@ -36,7 +36,7 @@
 - 内置 `CONFIG_TCP_CONG_BBR=y`，默认拥塞控制为 `bbr`；保留 `CONFIG_NET_SCH_FQ=y`。内核编译默认 `default_qdisc` 保持原厂默认 `pfifo_fast`；仓库附带 `tools/95_memcomp_tune.sh` 开机脚本，可在开机后自动设置 `bbr`、`fq` 和 MGLRU（见安装文档第 10 节）。
 
 ### Linux 7.3（及一项标注的 7.4）安全回移补丁
-已核对的前三批满足 KMI 8811 符号零差异（`missing 0 / added 0 / changed 0`）和 `module_layout` / `zs_*` CRC 完全不变；`0028` 同样不触碰导出符号，其官方 CI（run [`52492906590`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52492906590)）结果：`{{CI_STATUS_PLACEHOLDER}}`。
+已核对的前三批满足 KMI 8811 符号零差异（`missing 0 / added 0 / changed 0`）和 `module_layout` / `zs_*` CRC 完全不变；`0028` 同样不触碰导出符号，其官方 CI（run [`52492906590`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52492906590)）结果：`全部通过：`build` 与 `kunit` 均 `success`（KMI 8811 符号 `missing: 0`，6 个 `zs_*` 与 `module_layout` CRC 全部 `EXPECTED_OK`；KUnit 共 493 项 `0 fail`）`。
 
 - 第一批（`0023`）：MGLRU 可执行代码页优先保护、MGLRU 不可回收页回收路径修复（`b64727d264`、`0ee06ee38a`、`f7e698e326` 等价逻辑）；zsmalloc `zs_free()` 物理页在 `pool->lock` 外归还（6.1 安全适配）。
 - 第二批（`0024`–`0026`）：

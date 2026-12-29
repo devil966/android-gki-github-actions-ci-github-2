@@ -1,8 +1,8 @@
 # v0.3.1-preview.1 — Xiaomi 14 memcomp + LZ4KDS (SDDC) 与 `0028` MGLRU 代码页保护修正
 
 发布日期：2026-12-29  
-发布 commit（源码分支 `exp/v73-0028`）：`4a94cdb910f1b57eb0621d0f91d0c0cc01659098`  
-官方正式 CI 构建（`mode=both`）：[`52492906590`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52492906590) — `{{CI_STATUS_PLACEHOLDER}}`
+发布 commit（源码分支 `exp/v73-0028`）：7e52cf5494bc68eb40de7e89f7be6ba14429e24e  
+官方正式 CI 构建（`mode=both`）：[`52492906590`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52492906590) — `全部通过：`build` 与 `kunit` 均 `success`（KMI 8811 符号 `missing: 0`，6 个 `zs_*` 与 `module_layout` CRC 全部 `EXPECTED_OK`；KUnit 共 493 项 `0 fail`）`
 
 本版相对 `v0.3.0-preview.1` 新增补丁 `0028`，修复 6.1 上 MGLRU 代码页保护的“半生效”；默认压缩器仍为 **`lz4kds`**（内置 LZ4KD + SDDC v2），默认 TCP 拥塞控制仍为 **`bbr`**，MGLRU 内核默认开启。
 
@@ -19,7 +19,14 @@ KMI:         android14-11
 
 ## Release 资产（发布时生成并核对 SHA-256）
 
-{{ASSETS_TABLE_PLACEHOLDER}}
+| 文件 | 大小（bytes） | SHA-256 |
+| --- | ---: | --- |
+| `boot_b_memcomp.img` | 100663296 | `ce40def16a966b0d72c5b250a13a7bce3b4085b0a9237b1fee19efbcfcdf5fe2` |
+| `vendor_boot_b_memcomp.img` | 100663296 | `d5224378337a88f5c96ebce70da7a18668b3a0ebdc7691ab724d44ab95cb57c1` |
+| `Image` | 35314176 | `f4632998f0c896cf4985340bd9151ea230ad392083341d48c5f05fc48d05078a` |
+| `memcomp_selftest` | 781544 | `d1ac5b85c37addae4a70d8229b1c03594c3f0e18e9943e17b2fc3a813d6eaaa3` |
+| `SHA256SUMS.txt` | 336 | `f8a378da10190cbe7d367ef484033f7bdde948fde082491194d75cde6edaf52b` |
+| `houji-memcomp-v0.3.1-preview.1.zip` | 64477918 | `49b1e67cb2bfc4d1ba7cd2162ef3ee7c1cb0c4c0978173b85e66fdc60070a7f9` |
 
 ## 本版本新增内容
 
@@ -33,7 +40,7 @@ KMI:         android14-11
 
 ### KUnit 与 KMI
 - 本地 KUnit 预验证：共 **493 项**，`454 pass / 39 skip / 0 fail`（较上一版 491 项新增 2 项）。
-- 官方 CI `mode=both`（run [`52492906590`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52492906590)）：`{{CI_STATUS_PLACEHOLDER}}`
+- 官方 CI `mode=both`（run [`52492906590`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52492906590)）：`全部通过：`build` 与 `kunit` 均 `success`（KMI 8811 符号 `missing: 0`，6 个 `zs_*` 与 `module_layout` CRC 全部 `EXPECTED_OK`；KUnit 共 493 项 `0 fail`）`
 - `0028` 不涉及导出符号变更；`v0.3.0-preview.1` 的官方 CI（run `52462292136`）已确认 KMI 8811 个符号 `0 missing / 0 added / 0 changed`，`zs_*` 与 `module_layout` CRC 全部 `EXPECTED_OK`。
 
 ### 真机 A/B：MGLRU 代码页保护

@@ -9,7 +9,7 @@
 
 ## 2. KMI 与模块 CRC
 - `v0.3.0-preview.1` 官方 CI（run `52462292136`，`mode=both`）校验：baseline 与 candidate 各 8811 个导出符号，`missing: 0`、`added: 0`、`changed (excluding allowed zsmalloc owner moves): 0`。
-- `0028` 只改 `mm/vmscan.c` 内部逻辑与 KUnit，不新增、删除或修改导出符号；其官方 CI（run [`52492906590`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52492906590)，`mode=both`）结果：`{{CI_STATUS_PLACEHOLDER}}`。
+- `0028` 只改 `mm/vmscan.c` 内部逻辑与 KUnit，不新增、删除或修改导出符号；其官方 CI（run [`52492906590`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52492906590)，`mode=both`）结果：`全部通过：`build` 与 `kunit` 均 `success`（KMI 8811 符号 `missing: 0`，6 个 `zs_*` 与 `module_layout` CRC 全部 `EXPECTED_OK`；KUnit 共 493 项 `0 fail`）`。
 - `zs_create_pool` (`0xbcf1f0e6`)、`zs_destroy_pool` (`0xc69b7ee5`)、`zs_malloc` (`0xb29533ee`)、`zs_map_object` (`0xc341ae6d`)、`zs_unmap_object` (`0x924c46f8`)、`zs_free` (`0x958df3ac`) 及 `module_layout` (`0xea759d7f`) 全部 `EXPECTED_OK`。
 - 真机原厂 GKI 模块全部正常加载（`lsmod` 计数约 499），Wi-Fi（`qca_cld3_kiwi_v2` / `wlan0`）、蓝牙、`rfkill` 均工作正常，无 `disagrees about version` 或 `Unknown symbol` 报错。
 
@@ -18,7 +18,7 @@
 
 ## 3. KUnit 与 selftest
 - `0028` 本地 KUnit 预验证：共 493 项，`454 pass / 39 skip / 0 fail`（较 `v0.3.0-preview.1` 的 491 项新增 2 个 MGLRU 专项用例）。
-- `0028` 官方 CI（run [`52492906590`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52492906590)，x86_64 QEMU）：`{{CI_STATUS_PLACEHOLDER}}`。
+- `0028` 官方 CI（run [`52492906590`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52492906590)，x86_64 QEMU）：`全部通过：`build` 与 `kunit` 均 `success`（KMI 8811 符号 `missing: 0`，6 个 `zs_*` 与 `module_layout` CRC 全部 `EXPECTED_OK`；KUnit 共 493 项 `0 fail`）`。
 - `v0.3.0-preview.1` 官方 CI（run [`52462292136`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52462292136)）历史结果：491 项，`452 pass / 39 skip / 0 fail`。覆盖 memcomp 核心、MGLRU 回移（`memcomp_mglru_v73_port`）、zsmalloc 回移（`memcomp_zsmalloc_v73_port`）与 SDDC v2 异步队列/别名/增量/过期身份拒绝等用例。
 - 真机 selftest（默认非破坏性参数）：`pass:3 fail:0 xfail:0 xpass:0 skip:5 error:0`，观测到 256 个 memcomp PTE（type 27），换出数据完整性与 refault 校验通过。5 项跳过均因当前无 active swap 且默认不允许执行 swapoff。
 

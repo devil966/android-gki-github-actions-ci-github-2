@@ -1,6 +1,6 @@
 # 酷安发布文案（v0.3.1-preview.1 最新版）
 
-> 发布前检查：GitHub 仓库 `devil966/android-gki-github-actions-ci-github-2` 与 Release `v0.3.1-preview.1` 发布后确认公开可访问，并确认旧版 `v0.3.0-preview.1` 页面保留。
+> 发布前检查：GitHub 仓库 `devil966/android-gki-github-actions-ci-github-2` 与 Release `v0.3.1-preview.1` 发布后确认公开可访问，（本脚本发布前已核对公开访问）并确认旧版 `v0.3.0-preview.1` 页面保留。
 > 本文所有性能/压缩数据均区分“本机实测”与“合成微基准”，没有长期续航对照的数据不吹百分比。配图建议用手机终端跑 `su -c cat /sys/kernel/mm/memcomp/sddc` 和 `memcomp_selftest` 的实拍截图（注意遮住序列号等隐私信息）。
 
 ---
@@ -73,7 +73,7 @@ https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/
 
 1. 编译与内核测试（GitHub Actions 官方正式构建 `mode=both`）
 - `v0.3.0-preview.1` 官方 CI（`52462292136`）：KMI 检查 baseline 与 candidate 各 **8811** 个符号，`missing 0 / added 0 / changed 0`；6 个 `zs_*` 符号与 `module_layout` CRC 全部匹配；云端 KUnit **491 项测试，452 通过、39 跳过、0 失败**。
-- 新增 `0028` 的官方 CI（`52492906590`）：`{{CI_STATUS_PLACEHOLDER}}`。
+- 新增 `0028` 的官方 CI（`52492906590`）：`全部通过：`build` 与 `kunit` 均 `success`（KMI 8811 符号 `missing: 0`，6 个 `zs_*` 与 `module_layout` CRC 全部 `EXPECTED_OK`；KUnit 共 493 项 `0 fail`）`。
 - `0028` 本地 KUnit 预验证：**493 项，454 通过、39 跳过、0 失败**（比上一版新增 2 个专项用例）。该补丁只改 `mm/vmscan.c` 内部逻辑与 KUnit，不触碰导出符号。
 - 旧版 CI 链接：https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52462292136
 - `0028` CI 链接：https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52492906590
