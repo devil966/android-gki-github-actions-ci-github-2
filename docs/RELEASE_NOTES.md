@@ -2,7 +2,7 @@
 
 发布日期：2026-12-29  
 发布 commit（源码分支 `exp/v73-0028`）：7e52cf5494bc68eb40de7e89f7be6ba14429e24e  
-官方正式 CI 构建（`mode=both`）：[`52492906590`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52492906590) — `全部通过：`build` 与 `kunit` 均 `success`（KMI 8811 符号 `missing: 0`，6 个 `zs_*` 与 `module_layout` CRC 全部 `EXPECTED_OK`；KUnit 共 493 项 `0 fail`）`
+官方正式 CI 构建（`mode=both`）：[`52492906590`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52492906590) — `build 与 kunit 全部 success（KMI 8811 符号 `missing 0 / added 0 / changed 0`，`zs_*` 与 `module_layout` CRC 全部 `EXPECTED_OK`；云端 KUnit 493 项 `454 pass / 39 skip / 0 fail`）`
 
 本版相对 `v0.3.0-preview.1` 新增补丁 `0028`，修复 6.1 上 MGLRU 代码页保护的“半生效”；默认压缩器仍为 **`lz4kds`**（内置 LZ4KD + SDDC v2），默认 TCP 拥塞控制仍为 **`bbr`**，MGLRU 内核默认开启。
 
@@ -40,7 +40,7 @@ KMI:         android14-11
 
 ### KUnit 与 KMI
 - 本地 KUnit 预验证：共 **493 项**，`454 pass / 39 skip / 0 fail`（较上一版 491 项新增 2 项）。
-- 官方 CI `mode=both`（run [`52492906590`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52492906590)）：`全部通过：`build` 与 `kunit` 均 `success`（KMI 8811 符号 `missing: 0`，6 个 `zs_*` 与 `module_layout` CRC 全部 `EXPECTED_OK`；KUnit 共 493 项 `0 fail`）`
+- 官方 CI `mode=both`（run [`52492906590`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52492906590)）：`build 与 kunit 全部 success（KMI 8811 符号 `missing 0 / added 0 / changed 0`，`zs_*` 与 `module_layout` CRC 全部 `EXPECTED_OK`；云端 KUnit 493 项 `454 pass / 39 skip / 0 fail`）`
 - `0028` 不涉及导出符号变更；`v0.3.0-preview.1` 的官方 CI（run `52462292136`）已确认 KMI 8811 个符号 `0 missing / 0 added / 0 changed`，`zs_*` 与 `module_layout` CRC 全部 `EXPECTED_OK`。
 
 ### 真机 A/B：MGLRU 代码页保护

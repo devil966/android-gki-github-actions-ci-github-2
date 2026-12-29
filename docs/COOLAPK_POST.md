@@ -73,7 +73,7 @@ https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/
 
 1. 编译与内核测试（GitHub Actions 官方正式构建 `mode=both`）
 - `v0.3.0-preview.1` 官方 CI（`52462292136`）：KMI 检查 baseline 与 candidate 各 **8811** 个符号，`missing 0 / added 0 / changed 0`；6 个 `zs_*` 符号与 `module_layout` CRC 全部匹配；云端 KUnit **491 项测试，452 通过、39 跳过、0 失败**。
-- 新增 `0028` 的官方 CI（`52492906590`）：`全部通过：`build` 与 `kunit` 均 `success`（KMI 8811 符号 `missing: 0`，6 个 `zs_*` 与 `module_layout` CRC 全部 `EXPECTED_OK`；KUnit 共 493 项 `0 fail`）`。
+- 新增 `0028` 的官方 CI（`52492906590`）：`build 与 kunit 全部 success（KMI 8811 符号 `missing 0 / added 0 / changed 0`，`zs_*` 与 `module_layout` CRC 全部 `EXPECTED_OK`；云端 KUnit 493 项 `454 pass / 39 skip / 0 fail`）`。
 - `0028` 本地 KUnit 预验证：**493 项，454 通过、39 跳过、0 失败**（比上一版新增 2 个专项用例）。该补丁只改 `mm/vmscan.c` 内部逻辑与 KUnit，不触碰导出符号。
 - 旧版 CI 链接：https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52462292136
 - `0028` CI 链接：https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52492906590
