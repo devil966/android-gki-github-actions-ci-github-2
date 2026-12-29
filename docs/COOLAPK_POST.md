@@ -1,6 +1,6 @@
-# 酷安发布文案（v0.3.0-preview.1 最新版）
+# 酷安发布文案（v0.3.1-preview.1 最新版）
 
-> 发布前检查：GitHub 仓库 `devil966/android-gki-github-actions-ci-github-2` 和 Release `v0.3.0-preview.1` 已确认公开可访问（未登录 HTTP 200）。
+> 发布前检查：GitHub 仓库 `devil966/android-gki-github-actions-ci-github-2` 与 Release `v0.3.1-preview.1` 发布后确认公开可访问，（本脚本发布前已核对公开访问）并确认旧版 `v0.3.0-preview.1` 页面保留。
 > 本文所有性能/压缩数据均区分“本机实测”与“合成微基准”，没有长期续航对照的数据不吹百分比。配图建议用手机终端跑 `su -c cat /sys/kernel/mm/memcomp/sddc` 和 `memcomp_selftest` 的实拍截图（注意遮住序列号等隐私信息）。
 
 ---
@@ -8,8 +8,8 @@
 ## 标题（三选一）
 
 1. 【小米14】把 Linux 6.12 memcomp 塞进 HyperOS：内置 LZ4KDS 去重 + 7.3 内核优化，无 zram 也能压内存
-2. 小米14 自编译内核分享：去 zram 换 memcomp（LZ4KDS/SDDC），附 BBR 与三批 7.3 回移补丁
-3. 让 16G 内存更会省：小米 14 memcomp 内核 v0.3 预览版，支持 LZ4KDS 去重与 7.3 调度/内存回收优化
+2. 小米14 自编译内核分享：去 zram 换 memcomp（LZ4KDS/SDDC），附 BBR、三批 7.3 回移与 MGLRU 修正补丁
+3. 让 16G 内存更会省：小米 14 memcomp 内核 v0.3.1 预览版，支持 LZ4KDS 去重与 7.3 内存回收优化
 
 ## 正文（直接复制发布）
 
@@ -21,7 +21,10 @@
 项目仓库（源码补丁、CI、打包工具、文档全公开）：
 https://github.com/devil966/android-gki-github-actions-ci-github-2
 
-成品下载（`v0.3.0-preview.1`）：
+成品下载（`v0.3.1-preview.1`；本版相对 `v0.3.0-preview.1` 新增补丁 `0028` 修复代码页保护半生效）：
+https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.3.1-preview.1
+
+上一版（`v0.3.0-preview.1`，首批 7.3 回移版本）：
 https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.3.0-preview.1
 
 ---
@@ -48,12 +51,12 @@ https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/
 - SDDC v2 是我补强的版本：后台异步观察队列、Head/Tail 内容采样与匹配度排序、普通在池页原地提升为共享参照源（不额外复制一份浪费内存）、重复任务去重、编码页跳过扫描防空转。
 - 自带 `sddc` 计数器实时查去重效果和自检状态（下文有实测截图数据）。
 
-2. Linux 7.3 内核优化回移（共三批，另含一项明确标注的 7.4 稳定性修复）
+2. Linux 7.3 内核优化回移（三批回移 + 一项 `0028` 修正，另含一项明确标注的 7.4 稳定性修复）
 全部在 6.1 代码结构上做了等价适配，保持 KMI 和模块 CRC 不变：
-- 第一批：MGLRU 优先保护可执行代码页（减少应用切回来代码段被回收重读）、修复 MGLRU 不可回收页处理路径、zsmalloc `zs_free()` 把物理页归还挪到全局锁外（针对 6.1 锁模型安全改写，不是硬抄上游无锁代码）。
+- 第一批与 `0028` 修正：MGLRU 优先保护可执行代码页（减少应用切回来代码段被回收重读）、修复 MGLRU 不可回收页处理路径、zsmalloc `zs_free()` 把物理页归还挪到全局锁外（针对 6.1 锁模型安全改写，不是硬抄上游无锁代码）。后来复查发现，6.1 的隔离阶段会清掉晋升时设置的 `PG_referenced`，导致第一批代码页保护只“半生效”；第 28 个补丁 `0028` 在隔离已映射文件页时保留该标记，让首次使用晋升真正传导到回收决策阶段。本机同构建 A/B 压测中，代码页平均驻留从约 **84.5%** 提到约 **96.6%**（普通只读数据页修复后为 87–89%）；高压力下仍是相对优先保护，不是绝对不回收。
 - 第二批：跨核同步 IPI（`smp_call_function_single`）等待前提前放开抢占、F2FS checkpoint NAT 预读与缓存覆盖写快路径、futex 预计算哈希掩码、MGLRU 页表扫描不再阻塞 `process_mrelease`、kswapd boost 期间不累计失败次数，以及一项上游合入于 7.4 的 MGLRU 页类型计数一致性修复（`766f584cb627`）。
 - 第三批：epoll 热路径惰性 timer slack、COW 缺页减少冗余 `lru_add_drain`、文件读缓存批量查找减少 XArray 迭代、swap 预读去多余 drain、F2FS GC 定期下发 I/O plug 与 extent 缓存回收减少冗余扫描。
-- 诚实说明：像 F2FS 覆盖写、futex、4K 随机读这几项，我在本机合成压测里没有测出超过正常波动的稳定提升，保留是因为逻辑干净、风险低，不拿它们吹跑分。
+- 诚实说明：F2FS 覆盖写、F2FS checkpoint NAT 预读、futex 哈希掩码和 4K 随机读这几项，在本机合成压测里没有测出超过正常波动的稳定提升，保留是因为逻辑干净、风险低，不拿它们吹跑分；MGLRU 代码页保护在极高压力下只是优先保代码，不会让超出物理内存的代码页永不回收，并会让普通数据缓存更容易被让位淘汰，这是预期权衡。
 
 3. 网络与调度配套
 - 内核默认 TCP 拥塞控制已改为 **BBR**（`CONFIG_TCP_CONG_BBR=y`）。
@@ -68,17 +71,32 @@ https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/
 
 【三、实测数据（真机刚跑出来的，不吹虚的）】
 
-1. 编译与内核测试（GitHub Actions 官方正式构建 `52462292136`，非本地手搓未测版）
-- KMI 检查：baseline 与 candidate 各 **8811** 个符号，`missing 0 / added 0 / changed 0`；6 个 `zs_*` 符号与 `module_layout` CRC 全部匹配。
-- 云端 KUnit（QEMU x86_64）：**491 项测试，452 通过、39 跳过、0 失败**。
-- CI 链接：https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52462292136
+1. 编译与内核测试（GitHub Actions 官方正式构建 `mode=both`）
+- `v0.3.0-preview.1` 官方 CI（`52462292136`）：KMI 检查 baseline 与 candidate 各 **8811** 个符号，`missing 0 / added 0 / changed 0`；6 个 `zs_*` 符号与 `module_layout` CRC 全部匹配；云端 KUnit **491 项测试，452 通过、39 跳过、0 失败**。
+- 新增 `0028` 的官方 CI（`52492906590`）：`全部通过：`build` 与 `kunit` 均 `success`（KMI 8811 符号 `missing: 0`，6 个 `zs_*` 与 `module_layout` CRC 全部 `EXPECTED_OK`；KUnit 共 493 项 `0 fail`）`。
+- `0028` 本地 KUnit 预验证：**493 项，454 通过、39 跳过、0 失败**（比上一版新增 2 个专项用例）。该补丁只改 `mm/vmscan.c` 内部逻辑与 KUnit，不触碰导出符号。
+- 旧版 CI 链接：https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52462292136
+- `0028` CI 链接：https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52492906590
 
-2. 本发布成品真机验收（直接刷 Release 的 `boot_b_memcomp.img` 冷启动，并连续运行 30 分钟）
+2. `v0.3.0-preview.1` 成品真机验收（直接刷 Release 的 `boot_b_memcomp.img` 冷启动，并连续运行 30 分钟；`0028` 不改变 memcomp/默认配置）
 - 正常开机进桌面，`lsmod` 共 **499** 个模块（原厂模块全载，无 `disagrees about version`），Wi-Fi、蓝牙、基带正常。
 - 运行时状态：`compressor=lz4kds`、`exec_mode=page`、TCP `bbr`、`default_qdisc=fq`（开机脚本已自动设置）、MGLRU `0x0003`。
 - 真机 `memcomp_selftest`（默认非破坏性模式）：**`pass:3 fail:0 skip:5 error:0`**，256 个 memcomp PTE（type 27）换出与 refault 数据完整性全部通过。5 项跳过是因为当前无 active swap 且默认禁止执行 swapoff，不是报错。
 
-3. LZ4KDS + SDDC v2 去重压缩实测（连续开机约 30 分钟、`uptime` 1827 秒、日常后台不清的真实负载下读取同一时刻计数器）
+3. `0028` MGLRU 代码页保护真机 A/B
+- 同一台电脑 clang 19 本地编译，两个镜像只相差 `0028` 这约 20 行改动；基线 `boot_b` SHA-256 前缀 `157c54eadb4d97ff...`，修复版 `540d75d4e03b5c25...`。每次刷入冷启动后跑 `mglru_ab_clean`：128 MiB `PROT_EXEC` 代码页 + 128 MiB 普通只读数据页交错逐页触摸，256 MiB 限额 cgroup，同时分配 96 MiB 匿名内存施压，6 轮。
+
+| 轮次 | 代码页平均驻留率 | 普通只读数据页平均驻留率 | `sys_pgsteal_file_delta` |
+| --- | ---: | ---: | ---: |
+| A1（基线，未打 `0028`） | 84.45% | 84.54% | 357182 |
+| B1（修复，首次刷入） | 95.36% | 88.68% | 345291 |
+| B2（修复，第二次独立刷入） | 97.76% | 87.20% | 327151 |
+
+- 中等压力下代码页平均驻留从约 **84.5%** 提到约 **96.6%**；三轮 `sys_pgsteal_file_delta` 都非零，说明压力下确实发生了真实回收。
+- 实际完成 `A1-B1-B2`；原计划最后刷回基线的 A2 因手机重启后停在 fastboot 且 USB 断开未执行，B1/B2 两次独立刷入结果一致。
+- 极高压力下代码页仍会和普通数据页一起下降；这是相对优先保护，不是绝对不回收。
+
+4. LZ4KDS + SDDC v2 去重压缩实测（`v0.3.0-preview.1` 连续开机约 30 分钟、`uptime` 1827 秒、日常后台不清的真实负载下读取同一时刻计数器；`0028` 不修改压缩器，口径不变）
 - `stat`（逻辑压缩页字节 / LZ4KD 压缩流合计 / zsmalloc 物理池占用）：
   `1200312320 / 349430078 / 307970048`
   - 池内逻辑数据约 **1144.7 MiB**，LZ4KD 单页压缩流合计 **333.2 MiB（29.11%）**。
@@ -87,9 +105,9 @@ https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/
 - 同期 `sddc` 计数：`aliases 33655`（3.3 万多次完全重复页直接共享）、`deltas 33164`（3.3 万多次增量编码），`proof_failures=0`（编码后解码自检零错误）。
 - 注意口径：21.70% 是“扣除 SDDC 共享/增量节省后的有效压缩流占逻辑页比例”，25.66% 是“zsmalloc 物理池占逻辑页比例”（含 zsmalloc 槽位对齐等开销），两个口径都如实列出，跟单看压缩流或只看池大小的说法不一样。
 
-4. 7.3 优化里测出明确收益的合成微基准（注意：这是微基准，不等于游戏帧率直接提升百分比）
-- 跨核同步 IPI 长尾：`smp_call_function_single` 触发的跨核 `perf_read` p99 从第二批之前的 **21.35 µs** 降到约 **3.5–3.9 µs**（多次复测一致）。
-- epoll 立即返回热路径（CPU7 锁定 3.30GHz 交叉测试，每轮 200 万次）：单次调用从约 **331 ns** 降到约 **278 ns**（约快 16%）。
+5. 7.3 优化里测出明确收益的合成微基准（注意：这是微基准，不等于游戏帧率直接提升百分比）
+- 跨核同步 IPI 长尾：`smp_call_function_single` 触发的跨核 `perf_read` p99 从第二批之前的 **21.354 µs** 降到 **3.44–4.84 µs**（2026-12-29 再次复核一致）。
+- epoll 立即返回热路径（CPU7 锁定 3.30 GHz 交叉测试，每轮 200 万次）：单次调用从约 **331 ns** 降到约 **278 ns**（约快 16%）；2026-12-29 本次会话负载复核为 **290.9–297.8 ns**，基线 **330.8–332.3 ns**。该收益来自 `0027` 第三批，不是 `0028`。
 
 ---
 
@@ -162,5 +180,7 @@ fastboot reboot
 【六、目前还没做到 / 不保证的事】
 
 - 无 active swap 状态下，磁盘 swap 写回和 swapoff 分支没在真机破坏性测过（selftest 默认跳过那 5 项就是这个原因）。
+- F2FS 覆盖写快路径、checkpoint NAT 预读、futex hashmask 在合成压测中没测出超过正常波动的稳定提升；`filemap_get_read_batch` 的 4K 随机读也在波动范围内，未测出加速。保留这些改动是因为逻辑干净、风险低，不承诺跑分收益。
+- MGLRU 代码页保护在极高压力下只是优先保代码，而不是绝对不回收；普通数据缓存会更容易被让位淘汰。`0028` 的 A/B 实测完成了 `A1-B1-B2`，刷回基线的 A2 因 USB 断开未执行，两次独立刷入修复版结果一致。
 - 没有做几十个小时的长期压力老化，也没有做严格的同亮度/同信号/同室温续航 AB 对照。我日常不清后台用下来后台驻留和流畅度主观更好，但“续航提升百分之几”这种话没有实测对照我不说。
 - 代码和成品全是公开的，欢迎同固件版本的老哥刷机反馈（反馈问题时请带上 `OS` 版本、内核 build、`dmesg` 和 `/sys/kernel/mm/memcomp/sddc` 输出）。其他版本/机型请勿直接刷成品，想移植可以基于仓库补丁自行适配。
