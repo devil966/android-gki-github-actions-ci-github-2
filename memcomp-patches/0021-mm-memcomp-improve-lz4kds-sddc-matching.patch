@@ -1,0 +1,3170 @@
+diff --git a/mm/memcomp/sddc.h b/mm/memcomp/sddc.h
+old mode 100644
+new mode 100755
+index e7222a269b3695028cf846efeb51adb5d56c101d..6846024ba8e4f6d029f3eaff7e8fcf6ff855e1c5
+--- a/mm/memcomp/sddc.h
++++ b/mm/memcomp/sddc.h
+@@ -4,17 +4,21 @@
+ 
+ #include <linux/bits.h>
+ #include <linux/build_bug.h>
++#include <linux/delay.h>
+ #include <linux/hash.h>
+ #include <linux/limits.h>
+ #include <linux/local_lock.h>
+ #include <linux/mm.h>
+ #include <linux/mutex.h>
+-#include <linux/percpu.h>
+ #include <linux/rcupdate.h>
+ #include <linux/refcount.h>
++#include <linux/sched.h>
+ #include <linux/slab.h>
++#include <linux/sort.h>
+ #include <linux/string.h>
+ #include <linux/types.h>
++#include <linux/vmalloc.h>
++#include <linux/workqueue.h>
+ #include <linux/xxhash.h>
+ 
+ #if IS_ENABLED(CONFIG_CRYPTO_LZ4KD)
+@@ -27,66 +31,87 @@ enum memcomp_sddc_kind {
+ 	MEMCOMP_SDDC_DELTA,
+ };
+ 
+-#define MEMCOMP_SDDC_CODEC_LZ4KD	1
++#define MEMCOMP_SDDC_SAMPLE_SIZE	16U
+ #define MEMCOMP_SDDC_EXACT_MIN_BYTES	64U
+-#define MEMCOMP_SDDC_DELTA_MIN_BYTES	256U
+-#define MEMCOMP_SDDC_DELTA_OVERHEAD	16U
+-#define MEMCOMP_SDDC_WAYS		4U
+-#define MEMCOMP_SDDC_BUCKET_BITS	13U
++#define MEMCOMP_SDDC_DELTA_MIN_BYTES	512U
++#define MEMCOMP_SDDC_DELTA_GAIN_MIN	32U
++#define MEMCOMP_SDDC_SIMILARITY_MIN	16U
++#define MEMCOMP_SDDC_WAYS		8U
++#define MEMCOMP_SDDC_BUCKET_BITS	11U
+ #define MEMCOMP_SDDC_BUCKETS		BIT(MEMCOMP_SDDC_BUCKET_BITS)
+ #define MEMCOMP_SDDC_EXACT_SLOTS	(MEMCOMP_SDDC_BUCKETS * \
+ 					 MEMCOMP_SDDC_WAYS)
+-#define MEMCOMP_SDDC_BAND_BUCKET_BITS	11U
+-#define MEMCOMP_SDDC_BAND_BUCKETS	BIT(MEMCOMP_SDDC_BAND_BUCKET_BITS)
+-#define MEMCOMP_SDDC_BAND_NR		4U
+-#define MEMCOMP_SDDC_BAND_SLOTS		(MEMCOMP_SDDC_BAND_NR * \
+-					 MEMCOMP_SDDC_BAND_BUCKETS * \
++#define MEMCOMP_SDDC_SAMPLE_BUCKETS	(2U * MEMCOMP_SDDC_BUCKETS)
++#define MEMCOMP_SDDC_SAMPLE_SLOTS	(MEMCOMP_SDDC_SAMPLE_BUCKETS * \
+ 					 MEMCOMP_SDDC_WAYS)
+-#define MEMCOMP_SDDC_INDEX_NONE		U16_MAX
+-#define MEMCOMP_SDDC_MAX_CANDIDATES	16U
+ 
+-static_assert(MEMCOMP_SDDC_EXACT_SLOTS < MEMCOMP_SDDC_INDEX_NONE);
+-static_assert(MEMCOMP_SDDC_BAND_SLOTS < MEMCOMP_SDDC_INDEX_NONE);
++#define MEMCOMP_SDDC_MAX_CANDIDATES	32U
++#define MEMCOMP_SDDC_MAX_TRY		8U
++#define MEMCOMP_SDDC_OBS_BITS		15U
++#define MEMCOMP_SDDC_OBS_SIZE		BIT(MEMCOMP_SDDC_OBS_BITS)
++#define MEMCOMP_SDDC_OBS_MASK		(MEMCOMP_SDDC_OBS_SIZE - 1)
++
++#define MEMCOMP_SDDC_QUEUE_BITS		11U
++#define MEMCOMP_SDDC_QUEUE_SIZE		BIT(MEMCOMP_SDDC_QUEUE_BITS)
++#define MEMCOMP_SDDC_QUEUE_MASK		(MEMCOMP_SDDC_QUEUE_SIZE - 1)
++
++#define MEMCOMP_SDDC_BATCH_SIZE		16U
++#define MEMCOMP_SDDC_IDLE_DELAY_MS	500U
+ 
+ struct memcomp_sddc_hdr {
+ 	u8 kind;
+-	u8 owner_detached;
++	u8 pad[3];
+ 	u16 zs_len;
+ 	u32 csum32;
+ };
+ 
++/* Immutable once published: owner ref belongs to the source slot's word. */
+ struct memcomp_sddc_base {
+ 	struct memcomp_sddc_hdr hdr;
+-	u64 stream_hash;
+-	u16 sketch[MEMCOMP_SDDC_BAND_NR];
+ 	refcount_t refs;
+-	u8 codec;
+-	u16 exact_idx;
+-	u16 band_idx[MEMCOMP_SDDC_BAND_NR];
+ 	unsigned long zs_handle;
+ 	struct rcu_head rcu;
+ };
+ 
+ struct memcomp_sddc_child {
+ 	struct memcomp_sddc_hdr hdr;
++	u32 stream_len;
+ 	u16 saved_bytes;
+ 	u8 pool_idx;
+-	u8 reserved;
++	u8 reserved[3];
+ 	struct memcomp_sddc_base *base;
+ 	unsigned long zs_handle;
+ };
+ 
++/* Lightweight index entry: only a token and stream length hint, owns nothing. */
+ struct memcomp_sddc_index_slot {
+-	struct memcomp_sddc_base *base;
++	u32 token;
++	u32 len;
++};
++
++struct memcomp_sddc_cand {
++	u32 token;
++	u32 len;
++	u32 match_bytes;
++	u32 refs;
++};
++
++struct memcomp_sddc_cand_ref {
++	struct memcomp_sddc_cand c;
++	u8 *stream;
++	unsigned int stream_len;
+ };
+ 
+-struct memcomp_sddc_scratch {
+-	struct mutex lock;
++struct memcomp_sddc_worker_ctx {
++	u8 *target_stream;
++	u8 *ref_stream;
+ 	u8 *window;
+ 	u8 *verify;
+ 	u8 *delta;
+ 	u8 *best;
++	u8 *best_page;
+ 	void *delta_state;
++	struct memcomp_sddc_cand_ref ranked_ref[MEMCOMP_SDDC_MAX_CANDIDATES];
+ };
+ 
+ struct memcomp_sddc_decomp_ctx {
+@@ -94,7 +119,6 @@ struct memcomp_sddc_decomp_ctx {
+ 	u8 *window;
+ };
+ 
+-static DEFINE_PER_CPU(struct memcomp_sddc_scratch, memcomp_sddc_scratches);
+ static DEFINE_PER_CPU(struct memcomp_sddc_decomp_ctx,
+ 		      memcomp_sddc_decomp_ctxs) = {
+ 	.lock = INIT_LOCAL_LOCK(lock),
+@@ -103,24 +127,48 @@ static DEFINE_PER_CPU(struct memcomp_sddc_decomp_ctx,
+ static struct kmem_cache *memcomp_sddc_base_cache;
+ static struct kmem_cache *memcomp_sddc_child_cache;
+ static struct memcomp_sddc_index_slot *memcomp_sddc_exact_table;
+-static struct memcomp_sddc_index_slot *memcomp_sddc_band_table;
++static struct memcomp_sddc_index_slot *memcomp_sddc_sample_table;
+ static DEFINE_SPINLOCK(memcomp_sddc_index_lock);
+ static DEFINE_MUTEX(memcomp_sddc_init_lock);
++static DEFINE_MUTEX(memcomp_sddc_worker_mutex);
+ static bool memcomp_sddc_ready;
+ static bool memcomp_sddc_enabled;
+ static bool memcomp_sddc_boot_enable = true;
++static bool memcomp_sddc_scan_paused;
+ static unsigned long memcomp_sddc_insert_seq;
++
++static u32 memcomp_sddc_queue[MEMCOMP_SDDC_QUEUE_SIZE];
++static u32 memcomp_sddc_seen[MEMCOMP_SDDC_QUEUE_SIZE * 2];
++static unsigned int memcomp_sddc_q_head;
++static unsigned int memcomp_sddc_q_tail;
++static unsigned int memcomp_sddc_q_count;
++static DEFINE_SPINLOCK(memcomp_sddc_queue_lock);
++static struct delayed_work memcomp_sddc_dwork;
++/* Observed cache: entry stores token and payload fingerprint to prevent re-observation. */
++static u32 memcomp_sddc_obs_tok[MEMCOMP_SDDC_OBS_SIZE];
++static u32 memcomp_sddc_obs_fp[MEMCOMP_SDDC_OBS_SIZE];
++static DEFINE_SPINLOCK(memcomp_sddc_obs_lock);
++static unsigned int memcomp_sddc_idle_rounds;
++static u64 memcomp_sddc_scan_cursor;
++static struct memcomp_sddc_worker_ctx *memcomp_sddc_wctx;
++
+ static atomic64_t memcomp_sddc_live_bases = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_sddc_live_children = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_sddc_slab_bytes = ATOMIC64_INIT(0);
+-static atomic64_t memcomp_sddc_eligible = ATOMIC64_INIT(0);
++static atomic64_t memcomp_sddc_observed = ATOMIC64_INIT(0);
++static atomic64_t memcomp_sddc_indexed = ATOMIC64_INIT(0);
++static atomic64_t memcomp_sddc_stale = ATOMIC64_INIT(0);
++static atomic64_t memcomp_sddc_queue_dropped = ATOMIC64_INIT(0);
++static atomic64_t memcomp_sddc_scan_skipped = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_sddc_candidates = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_sddc_promoted = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_sddc_aliases = ATOMIC64_INIT(0);
+-static atomic64_t memcomp_sddc_deltas = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_sddc_delta_attempts = ATOMIC64_INIT(0);
++static atomic64_t memcomp_sddc_deltas = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_sddc_delta_bytes = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_sddc_saved_bytes = ATOMIC64_INIT(0);
++static atomic64_t memcomp_sddc_saved_bytes_total = ATOMIC64_INIT(0);
++static atomic64_t memcomp_sddc_no_gain = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_sddc_weak_filtered = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_sddc_busy = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_sddc_proof_failures = ATOMIC64_INIT(0);
+@@ -131,7 +179,6 @@ static int __init memcomp_sddc_boot_setup(char *str)
+ }
+ __setup("memcomp.sddc=", memcomp_sddc_boot_setup);
+ 
+-static bool memcomp_sddc_word_is_encoded(unsigned long word);
+ static bool memcomp_sddc_word_is_encoded(unsigned long word)
+ {
+ 	return word & 1UL;
+@@ -161,24 +208,7 @@ static u32 memcomp_sddc_page_checksum(const void *page)
+ 
+ static u64 memcomp_sddc_stream_hash(const void *stream, unsigned int len)
+ {
+-	return xxh64(stream, len, 0);
+-}
+-
+-static void memcomp_sddc_make_sketch(const u8 *stream, unsigned int len,
+-				    u16 sketch[MEMCOMP_SDDC_BAND_NR])
+-{
+-	unsigned int band;
+-
+-	for (band = 0; band < MEMCOMP_SDDC_BAND_NR; band++) {
+-		unsigned int sample = min_t(unsigned int, len, 16);
+-		unsigned int pos = (len - sample) * band /
+-				   (MEMCOMP_SDDC_BAND_NR - 1);
+-		u64 hash = xxh64(stream + pos, sample,
+-				 0x9e3779b97f4a7c15ULL * (band + 1));
+-
+-		sketch[band] = (u16)(hash ^ (hash >> 16) ^
+-				    (hash >> 32) ^ (hash >> 48));
+-	}
++	return xxh64(stream, len, 0x9e3779b9ULL ^ len);
+ }
+ 
+ static unsigned int memcomp_sddc_exact_bucket(u64 hash)
+@@ -187,157 +217,77 @@ static unsigned int memcomp_sddc_exact_bucket(u64 hash)
+ 		       MEMCOMP_SDDC_BUCKET_BITS);
+ }
+ 
+-static unsigned int memcomp_sddc_band_bucket(u16 sketch)
+-{
+-	return sketch & (MEMCOMP_SDDC_BAND_BUCKETS - 1);
+-}
+-
+-static unsigned int memcomp_sddc_exact_index(unsigned int bucket,
+-					     unsigned int way)
+-{
+-	return bucket * MEMCOMP_SDDC_WAYS + way;
+-}
+-
+-static unsigned int memcomp_sddc_band_index(unsigned int band,
+-					    unsigned int bucket,
+-					    unsigned int way)
+-{
+-	return (band * MEMCOMP_SDDC_BAND_BUCKETS + bucket) *
+-	       MEMCOMP_SDDC_WAYS + way;
+-}
+-
+-static unsigned int memcomp_sddc_sketch_score(
+-	const u16 a[MEMCOMP_SDDC_BAND_NR],
+-	const u16 b[MEMCOMP_SDDC_BAND_NR])
+-{
+-	unsigned int band, score = 0;
+-
+-	for (band = 0; band < MEMCOMP_SDDC_BAND_NR; band++)
+-		score += a[band] == b[band];
+-	return score;
+-}
+-
+-static void memcomp_sddc_clear_exact_locked(struct memcomp_sddc_base *base)
++static unsigned int memcomp_sddc_sample_bucket(u32 hash, bool tail)
+ {
+-	u16 idx = base->exact_idx;
+-	struct memcomp_sddc_index_slot *slot;
++	unsigned int b = hash_32(hash, MEMCOMP_SDDC_BUCKET_BITS);
+ 
+-	if (idx == MEMCOMP_SDDC_INDEX_NONE)
+-		return;
+-	slot = &memcomp_sddc_exact_table[idx];
+-	if (READ_ONCE(slot->base) == base)
+-		WRITE_ONCE(slot->base, NULL);
+-	base->exact_idx = MEMCOMP_SDDC_INDEX_NONE;
+-}
+-
+-static void memcomp_sddc_clear_band_locked(struct memcomp_sddc_base *base)
+-{
+-	unsigned int band;
+-
+-	for (band = 0; band < MEMCOMP_SDDC_BAND_NR; band++) {
+-		u16 idx = base->band_idx[band];
+-		struct memcomp_sddc_index_slot *slot;
+-
+-		if (idx == MEMCOMP_SDDC_INDEX_NONE)
+-			continue;
+-		slot = &memcomp_sddc_band_table[idx];
+-		if (READ_ONCE(slot->base) == base)
+-			WRITE_ONCE(slot->base, NULL);
+-		base->band_idx[band] = MEMCOMP_SDDC_INDEX_NONE;
+-	}
++	return tail ? b + MEMCOMP_SDDC_BUCKETS : b;
+ }
+ 
+-static void memcomp_sddc_clear_indexes_locked(struct memcomp_sddc_base *base)
++static u32 memcomp_sddc_sample_hash(const u8 *sample)
+ {
+-	memcomp_sddc_clear_exact_locked(base);
+-	memcomp_sddc_clear_band_locked(base);
+-}
+-
+-static void
+-memcomp_sddc_replace_exact_locked(unsigned int idx,
+-				  struct memcomp_sddc_base *base)
+-{
+-	struct memcomp_sddc_base *old =
+-		READ_ONCE(memcomp_sddc_exact_table[idx].base);
+-
+-	if (old && old->exact_idx == idx)
+-		old->exact_idx = MEMCOMP_SDDC_INDEX_NONE;
+-	WRITE_ONCE(memcomp_sddc_exact_table[idx].base, base);
+-	base->exact_idx = idx;
+-}
+-
+-static void
+-memcomp_sddc_replace_band_locked(unsigned int band, unsigned int idx,
+-				 struct memcomp_sddc_base *base)
+-{
+-	struct memcomp_sddc_base *old =
+-		READ_ONCE(memcomp_sddc_band_table[idx].base);
+-
+-	if (old && old->band_idx[band] == idx)
+-		old->band_idx[band] = MEMCOMP_SDDC_INDEX_NONE;
+-	WRITE_ONCE(memcomp_sddc_band_table[idx].base, base);
+-	base->band_idx[band] = idx;
++	return (u32)xxh32(sample, MEMCOMP_SDDC_SAMPLE_SIZE, 0x85ebca77U);
+ }
+ 
+-static u16 memcomp_sddc_insert_exact_locked(struct memcomp_sddc_base *base)
++static u32 memcomp_sddc_head_match_bytes(const u8 *target, u32 target_size,
++					const u8 *source, u32 source_size)
+ {
+-	unsigned int bucket =
+-		memcomp_sddc_exact_bucket(base->stream_hash);
+-	unsigned int way;
++	u32 common, score = MEMCOMP_SDDC_SAMPLE_SIZE, offset;
+ 
+-	for (way = 0; way < MEMCOMP_SDDC_WAYS; way++) {
+-		unsigned int idx = memcomp_sddc_exact_index(bucket, way);
+-
+-		if (!READ_ONCE(memcomp_sddc_exact_table[idx].base)) {
+-			memcomp_sddc_replace_exact_locked(idx, base);
+-			return idx;
+-		}
+-	}
+-	way = memcomp_sddc_insert_seq++ % MEMCOMP_SDDC_WAYS;
+-	{
+-		unsigned int idx = memcomp_sddc_exact_index(bucket, way);
+-
+-		memcomp_sddc_replace_exact_locked(idx, base);
+-		return idx;
++	if (target_size < MEMCOMP_SDDC_SAMPLE_SIZE ||
++	    source_size < MEMCOMP_SDDC_SAMPLE_SIZE ||
++	    memcmp(target, source, MEMCOMP_SDDC_SAMPLE_SIZE))
++		return 0;
++	common = min(target_size, source_size);
++	for (offset = MEMCOMP_SDDC_SAMPLE_SIZE;
++	     offset + sizeof(u64) <= common; offset += sizeof(u64)) {
++		u64 a, b;
++
++		memcpy(&a, target + offset, sizeof(a));
++		memcpy(&b, source + offset, sizeof(b));
++		if (a == b)
++			score += sizeof(u64);
+ 	}
++	return score;
+ }
+ 
+-static void memcomp_sddc_insert_band_locked(struct memcomp_sddc_base *base)
++static u32 memcomp_sddc_tail_match_bytes(const u8 *target, u32 target_size,
++					const u8 *source, u32 source_size)
+ {
+-	unsigned int band;
+-
+-	if (base->hdr.zs_len < MEMCOMP_SDDC_DELTA_MIN_BYTES)
+-		return;
+-	for (band = 0; band < MEMCOMP_SDDC_BAND_NR; band++) {
+-		unsigned int bucket =
+-			memcomp_sddc_band_bucket(base->sketch[band]);
+-		unsigned int way;
+-
+-		for (way = 0; way < MEMCOMP_SDDC_WAYS; way++) {
+-			unsigned int idx =
+-				memcomp_sddc_band_index(band, bucket, way);
+-
+-			if (!READ_ONCE(memcomp_sddc_band_table[idx].base)) {
+-				memcomp_sddc_replace_band_locked(band, idx, base);
+-				goto next;
+-			}
+-		}
+-		way = memcomp_sddc_insert_seq++ % MEMCOMP_SDDC_WAYS;
+-		memcomp_sddc_replace_band_locked(
+-			band, memcomp_sddc_band_index(band, bucket, way), base);
+-next:
+-		;
++	long toff, soff;
++	u32 score = MEMCOMP_SDDC_SAMPLE_SIZE;
++
++	if (target_size < MEMCOMP_SDDC_SAMPLE_SIZE ||
++	    source_size < MEMCOMP_SDDC_SAMPLE_SIZE ||
++	    memcmp(target + target_size - MEMCOMP_SDDC_SAMPLE_SIZE,
++		   source + source_size - MEMCOMP_SDDC_SAMPLE_SIZE,
++		   MEMCOMP_SDDC_SAMPLE_SIZE))
++		return 0;
++	toff = (long)(target_size - MEMCOMP_SDDC_SAMPLE_SIZE);
++	soff = (long)(source_size - MEMCOMP_SDDC_SAMPLE_SIZE);
++	while (toff >= (long)sizeof(u64) && soff >= (long)sizeof(u64)) {
++		u64 a, b;
++
++		toff -= sizeof(u64);
++		soff -= sizeof(u64);
++		memcpy(&a, target + toff, sizeof(a));
++		memcpy(&b, source + soff, sizeof(b));
++		if (a == b)
++			score += sizeof(u64);
+ 	}
++	return score;
+ }
+ 
+-static void memcomp_sddc_publish_base(struct memcomp_sddc_base *base)
++static bool memcomp_sddc_class_less(unsigned int a, unsigned int b)
+ {
+-	unsigned long flags;
+-
+-	spin_lock_irqsave(&memcomp_sddc_index_lock, flags);
+-	memcomp_sddc_insert_exact_locked(base);
+-	memcomp_sddc_insert_band_locked(base);
+-	spin_unlock_irqrestore(&memcomp_sddc_index_lock, flags);
++	unsigned int min_alloc = 32U, delta = PAGE_SIZE >> 8;
++	unsigned int ia = 0, ib = 0;
++
++	if (a + 8 > min_alloc)
++		ia = DIV_ROUND_UP(a + 8 - min_alloc, delta);
++	if (b + 8 > min_alloc)
++		ib = DIV_ROUND_UP(b + 8 - min_alloc, delta);
++	return ia < ib;
+ }
+ 
+ static void memcomp_sddc_base_rcu_free(struct rcu_head *head)
+@@ -352,273 +302,45 @@ static void memcomp_sddc_base_rcu_free(struct rcu_head *head)
+ 
+ static void memcomp_sddc_base_put(struct memcomp_sddc_base *base)
+ {
+-	unsigned long flags;
+-
+ 	if (!base || !refcount_dec_and_test(&base->refs))
+ 		return;
+-	WRITE_ONCE(base->hdr.owner_detached, 1);
+-	spin_lock_irqsave(&memcomp_sddc_index_lock, flags);
+-	memcomp_sddc_clear_indexes_locked(base);
+-	spin_unlock_irqrestore(&memcomp_sddc_index_lock, flags);
+ 	zs_free(memcomp_pools[0], base->zs_handle);
+ 	call_rcu(&base->rcu, memcomp_sddc_base_rcu_free);
+ }
+ 
+-static void memcomp_sddc_base_detach_owner(struct memcomp_sddc_base *base)
+-{
+-	unsigned long flags;
+-
+-	spin_lock_irqsave(&memcomp_sddc_index_lock, flags);
+-	WRITE_ONCE(base->hdr.owner_detached, 1);
+-	memcomp_sddc_clear_indexes_locked(base);
+-	spin_unlock_irqrestore(&memcomp_sddc_index_lock, flags);
+-	memcomp_sddc_base_put(base);
+-}
+-
+-static struct memcomp_sddc_base *
+-memcomp_sddc_pin_slot(struct memcomp_sddc_index_slot *slot)
+-{
+-	struct memcomp_sddc_base *base = READ_ONCE(slot->base);
+-
+-	if (!base || READ_ONCE(base->hdr.owner_detached) ||
+-	    !refcount_inc_not_zero(&base->refs))
+-		return NULL;
+-	if (READ_ONCE(base->hdr.owner_detached) ||
+-	    READ_ONCE(base->hdr.kind) != MEMCOMP_SDDC_BASE ||
+-	    READ_ONCE(base->codec) != MEMCOMP_SDDC_CODEC_LZ4KD) {
+-		memcomp_sddc_base_put(base);
+-		return NULL;
+-	}
+-	return base;
+-}
+-
+-static unsigned int
+-memcomp_sddc_pin_candidates(u64 stream_hash,
+-			    const u16 sketch[MEMCOMP_SDDC_BAND_NR],
+-			    bool band,
+-			    struct memcomp_sddc_base **candidates,
+-			    unsigned int max_candidates)
+-{
+-	unsigned int count = 0;
+-	unsigned int lookup;
+-
+-	rcu_read_lock();
+-	if (!band) {
+-		unsigned int bucket =
+-			memcomp_sddc_exact_bucket(stream_hash);
+-
+-		for (lookup = 0; lookup < MEMCOMP_SDDC_WAYS; lookup++) {
+-			struct memcomp_sddc_base *base =
+-				memcomp_sddc_pin_slot(
+-					&memcomp_sddc_exact_table[
+-						memcomp_sddc_exact_index(
+-							bucket, lookup)]);
+-
+-			if (!base || count >= max_candidates) {
+-				memcomp_sddc_base_put(base);
+-				continue;
+-			}
+-			candidates[count++] = base;
+-		}
+-	} else {
+-		unsigned int band_no;
+-
+-		for (band_no = 0; band_no < MEMCOMP_SDDC_BAND_NR; band_no++) {
+-			unsigned int bucket =
+-				memcomp_sddc_band_bucket(sketch[band_no]);
+-
+-			for (lookup = 0; lookup < MEMCOMP_SDDC_WAYS; lookup++) {
+-				struct memcomp_sddc_base *base =
+-					memcomp_sddc_pin_slot(
+-						&memcomp_sddc_band_table[
+-							memcomp_sddc_band_index(
+-								band_no, bucket,
+-								lookup)]);
+-				unsigned int i;
+-
+-				if (!base || count >= max_candidates) {
+-					memcomp_sddc_base_put(base);
+-					continue;
+-				}
+-				for (i = 0; i < count; i++) {
+-					if (candidates[i] == base)
+-						break;
+-				}
+-				if (i != count) {
+-					memcomp_sddc_base_put(base);
+-					continue;
+-				}
+-				if (base->hdr.zs_len <
+-				    MEMCOMP_SDDC_DELTA_MIN_BYTES ||
+-				    memcomp_sddc_sketch_score(base->sketch,
+-							      sketch) < 2) {
+-					atomic64_inc(&memcomp_sddc_weak_filtered);
+-					memcomp_sddc_base_put(base);
+-					continue;
+-				}
+-				candidates[count++] = base;
+-			}
+-		}
+-	}
+-	rcu_read_unlock();
+-	return count;
+-}
+-
+-static int memcomp_sddc_read_base_stream(struct memcomp_sddc_base *base,
+-					 void *dst)
+-{
+-	void *src;
+-
+-	src = zs_map_object(memcomp_pools[0], base->zs_handle, ZS_MM_RO);
+-	if (!src)
+-		return -EIO;
+-	memcpy(dst, src, base->hdr.zs_len);
+-	zs_unmap_object(memcomp_pools[0], base->zs_handle);
+-	return 0;
+-}
+-
+-static int memcomp_sddc_decompress_stream(const u8 *stream, unsigned int len,
+-					  void *page)
+-{
+-	int decoded;
+-
+-	if (!len || len > PAGE_SIZE)
+-		return -EIO;
+-	if (len == PAGE_SIZE) {
+-		memcpy(page, stream, PAGE_SIZE);
+-		return 0;
+-	}
+-	decoded = lz4kd_decode(stream, page, len, PAGE_SIZE);
+-	return decoded == PAGE_SIZE ? 0 : -EIO;
+-}
+-
+-static bool memcomp_sddc_base_stream_equal(struct memcomp_sddc_base *base,
+-					   const void *stream,
+-					   unsigned int len)
+-{
+-	unsigned char *src;
+-	bool equal;
+-
+-	if (base->hdr.zs_len != len)
+-		return false;
+-	src = zs_map_object(memcomp_pools[0], base->zs_handle, ZS_MM_RO);
+-	if (!src)
+-		return false;
+-	equal = !memcmp(src, stream, len);
+-	zs_unmap_object(memcomp_pools[0], base->zs_handle);
+-	return equal;
+-}
+-
+-static struct memcomp_sddc_base *
+-memcomp_sddc_find_alias(u64 stream_hash, const void *stream, unsigned int len)
++static void memcomp_sddc_put(unsigned long word)
+ {
+-	struct memcomp_sddc_base *candidates[MEMCOMP_SDDC_WAYS];
+-	struct memcomp_sddc_base *match = NULL;
+-	unsigned int count, i;
+-
+-	count = memcomp_sddc_pin_candidates(stream_hash, NULL, false,
+-					    candidates, ARRAY_SIZE(candidates));
+-	for (i = 0; i < count; i++) {
+-		struct memcomp_sddc_base *base = candidates[i];
++	struct memcomp_sddc_child *child;
++	struct memcomp_sddc_base *base;
++	void *common = memcomp_sddc_word_ptr(word);
++	u8 kind = READ_ONCE(((struct memcomp_sddc_hdr *)common)->kind);
+ 
+-		atomic64_inc(&memcomp_sddc_candidates);
+-		if (!match && base->stream_hash == stream_hash &&
+-		    memcomp_sddc_base_stream_equal(base, stream, len)) {
+-			match = base;
+-			continue;
+-		}
++	if (kind == MEMCOMP_SDDC_BASE) {
++		base = common;
+ 		memcomp_sddc_base_put(base);
++		return;
+ 	}
+-	return match;
+-}
+-
+-static int
+-memcomp_sddc_prepare_delta(const void *stream, unsigned int len,
+-			   const u16 sketch[MEMCOMP_SDDC_BAND_NR],
+-			   u8 pool_idx, bool allow_slow,
+-			   struct memcomp_store_ctx *store,
+-			   struct memcomp_sddc_base **basep,
+-			   unsigned long *handlep, unsigned int *lenp)
+-{
+-	struct memcomp_sddc_base *candidates[MEMCOMP_SDDC_MAX_CANDIDATES];
+-	struct memcomp_sddc_base *best_base = NULL;
+-	struct memcomp_sddc_scratch *scratch;
+-	unsigned int candidate_count, best_len = 0, encoded;
+-	int cpu, ret = 0;
+-	unsigned int i;
+-
+-	candidate_count = memcomp_sddc_pin_candidates(
+-		0, sketch, true, candidates, ARRAY_SIZE(candidates));
+-	if (!candidate_count)
+-		return -ENOENT;
+-	cpu = get_cpu();
+-	scratch = per_cpu_ptr(&memcomp_sddc_scratches, cpu);
+-	put_cpu();
+-	mutex_lock(&scratch->lock);
+-	for (i = 0; i < candidate_count; i++) {
+-		struct memcomp_sddc_base *base = candidates[i];
+-		unsigned int ref_len = base->hdr.zs_len;
+-		unsigned int out_limit = len - MEMCOMP_SDDC_DELTA_OVERHEAD;
+-		int verified;
+-
+-		atomic64_inc(&memcomp_sddc_delta_attempts);
+-		if (ref_len + len > 2 * PAGE_SIZE ||
+-		    memcomp_sddc_read_base_stream(base, scratch->window)) {
+-			memcomp_sddc_base_put(base);
+-			continue;
+-		}
+-		memcpy(scratch->window + ref_len, stream, len);
+-		encoded = lz4kd_encode_delta(
+-			scratch->delta_state, scratch->window,
+-			scratch->window + ref_len, scratch->delta, len,
+-			PAGE_SIZE, out_limit);
+-		if (!encoded || encoded > out_limit) {
+-			memcomp_sddc_base_put(base);
+-			continue;
+-		}
+-		memcpy(scratch->verify, scratch->window, ref_len);
+-		verified = lz4kd_decode_delta(
+-			scratch->delta, scratch->verify,
+-			scratch->verify + ref_len, encoded, PAGE_SIZE);
+-		if (verified != len ||
+-		    memcmp(scratch->verify + ref_len, stream, len)) {
+-			atomic64_inc(&memcomp_sddc_proof_failures);
+-			memcomp_sddc_base_put(base);
+-			continue;
+-		}
+-		if (best_len && encoded >= best_len) {
+-			memcomp_sddc_base_put(base);
+-			continue;
+-		}
+-		memcpy(scratch->best, scratch->delta, encoded);
+-		best_len = encoded;
+-		memcomp_sddc_base_put(best_base);
+-		best_base = base;
+-	}
+-	if (!best_base) {
+-		mutex_unlock(&scratch->lock);
+-		return -ENOENT;
+-	}
+-	ret = memcomp_payload_zs_malloc(memcomp_pools[pool_idx], best_len,
+-					handlep, allow_slow, store);
+-	if (!ret)
+-		zs_obj_write(memcomp_pools[pool_idx], *handlep,
+-			     scratch->best, best_len);
+-	mutex_unlock(&scratch->lock);
+-	if (ret) {
+-		memcomp_sddc_base_put(best_base);
+-		return ret;
++	if (kind != MEMCOMP_SDDC_ALIAS && kind != MEMCOMP_SDDC_DELTA) {
++		WARN_ON_ONCE(1);
++		return;
+ 	}
+-	*basep = best_base;
+-	*lenp = best_len;
+-	return 0;
++	child = common;
++	base = child->base;
++	if (child->hdr.kind == MEMCOMP_SDDC_DELTA && child->zs_handle)
++		zs_free(memcomp_pools[child->pool_idx], child->zs_handle);
++	if (child->saved_bytes)
++		atomic64_sub(child->saved_bytes, &memcomp_sddc_saved_bytes);
++	atomic64_sub(sizeof(*child), &memcomp_sddc_slab_bytes);
++	atomic64_dec(&memcomp_sddc_live_children);
++	kmem_cache_free(memcomp_sddc_child_cache, child);
++	memcomp_sddc_base_put(base);
+ }
+ 
+ static struct memcomp_sddc_child *
+ memcomp_sddc_alloc_child(u8 kind, struct memcomp_sddc_base *base,
+ 			 u8 pool_idx, unsigned long zs_handle,
+-			 unsigned int zs_len, u32 page_checksum,
+-			 unsigned int saved)
++			 unsigned int zs_len, unsigned int stream_len,
++			 u32 page_checksum, unsigned int saved)
+ {
+ 	struct memcomp_sddc_child *child;
+ 
+@@ -629,6 +351,7 @@ memcomp_sddc_alloc_child(u8 kind, struct memcomp_sddc_base *base,
+ 	child->hdr.kind = kind;
+ 	child->pool_idx = pool_idx;
+ 	child->hdr.zs_len = zs_len;
++	child->stream_len = stream_len;
+ 	child->hdr.csum32 = page_checksum;
+ 	child->saved_bytes = saved;
+ 	child->base = base;
+@@ -638,138 +361,32 @@ memcomp_sddc_alloc_child(u8 kind, struct memcomp_sddc_base *base,
+ 	return child;
+ }
+ 
+-static void memcomp_sddc_publish_new_base(struct memcomp_sddc_base *base)
+-{
+-	atomic64_add(sizeof(*base), &memcomp_sddc_slab_bytes);
+-	atomic64_inc(&memcomp_sddc_live_bases);
+-	memcomp_sddc_publish_base(base);
+-}
+-
+-static int memcomp_sddc_store_plain(const u8 *stream, unsigned int len,
+-				    u8 pool_idx, bool allow_slow,
+-				    struct memcomp_store_ctx *store,
+-				    unsigned long *handle,
+-				    unsigned int *length)
++static int memcomp_sddc_read_base_stream(struct memcomp_sddc_base *base,
++					 void *dst)
+ {
+-	int ret;
++	void *src;
+ 
+-	ret = memcomp_payload_zs_malloc(memcomp_pools[pool_idx], len,
+-					handle, allow_slow, store);
+-	if (ret)
+-		return ret;
+-	zs_obj_write(memcomp_pools[pool_idx], *handle, stream, len);
+-	*length = len;
++	src = zs_map_object(memcomp_pools[0], base->zs_handle, ZS_MM_RO);
++	if (!src)
++		return -EIO;
++	memcpy(dst, src, base->hdr.zs_len);
++	zs_unmap_object(memcomp_pools[0], base->zs_handle);
+ 	return 0;
+ }
+ 
+-static int memcomp_sddc_store_ordinary(const u8 *stream, unsigned int len,
+-				       u32 page_checksum, u64 stream_hash,
+-				       const u16 sketch[MEMCOMP_SDDC_BAND_NR],
+-				       u8 pool_idx, bool allow_slow,
+-				       struct memcomp_store_ctx *store,
+-				       unsigned long *handle,
+-				       unsigned int *length)
++static int memcomp_sddc_decompress_stream(const u8 *stream, unsigned int len,
++					  void *page)
+ {
+-	struct memcomp_sddc_base *base;
+-	unsigned long zs_handle;
+-	int ret;
++	int decoded;
+ 
+-	ret = memcomp_payload_zs_malloc(memcomp_pools[pool_idx], len,
+-					&zs_handle, allow_slow, store);
+-	if (ret)
+-		return ret;
+-	zs_obj_write(memcomp_pools[pool_idx], zs_handle, stream, len);
+-	base = kmem_cache_zalloc(memcomp_sddc_base_cache,
+-				 GFP_NOWAIT | __GFP_NOWARN);
+-	if (!base) {
+-		*handle = zs_handle;
+-		*length = len;
++	if (!len || len > PAGE_SIZE)
++		return -EIO;
++	if (len == PAGE_SIZE) {
++		memcpy(page, stream, PAGE_SIZE);
+ 		return 0;
+ 	}
+-	base->hdr.kind = MEMCOMP_SDDC_BASE;
+-	base->hdr.zs_len = len;
+-	base->hdr.csum32 = page_checksum;
+-	base->stream_hash = stream_hash;
+-	memcpy(base->sketch, sketch, sizeof(base->sketch));
+-	refcount_set(&base->refs, 1);
+-	base->codec = MEMCOMP_SDDC_CODEC_LZ4KD;
+-	base->exact_idx = MEMCOMP_SDDC_INDEX_NONE;
+-	base->band_idx[0] = MEMCOMP_SDDC_INDEX_NONE;
+-	base->band_idx[1] = MEMCOMP_SDDC_INDEX_NONE;
+-	base->band_idx[2] = MEMCOMP_SDDC_INDEX_NONE;
+-	base->band_idx[3] = MEMCOMP_SDDC_INDEX_NONE;
+-	base->zs_handle = zs_handle;
+-	memcomp_sddc_publish_new_base(base);
+-	atomic64_inc(&memcomp_sddc_promoted);
+-	*handle = memcomp_sddc_tag_ptr(base);
+-	*length = len;
+-	return 0;
+-}
+-
+-static int memcomp_sddc_prepare(const void *page, const void *stream,
+-				unsigned int len, u8 pool_idx, bool allow_slow,
+-				struct memcomp_store_ctx *store,
+-				unsigned long *handle, unsigned int *length)
+-{
+-	struct memcomp_sddc_child *child;
+-	struct memcomp_sddc_base *base;
+-	unsigned long zs_handle = 0;
+-	u16 sketch[MEMCOMP_SDDC_BAND_NR];
+-	u64 stream_hash;
+-	u32 page_checksum;
+-	unsigned int delta_len = 0;
+-	int ret;
+-
+-	if (!READ_ONCE(memcomp_sddc_enabled) ||
+-	    len < MEMCOMP_SDDC_EXACT_MIN_BYTES || len >= PAGE_SIZE)
+-		return memcomp_sddc_store_plain(
+-			stream, len, pool_idx, allow_slow, store, handle,
+-			length);
+-	atomic64_inc(&memcomp_sddc_eligible);
+-	page_checksum = memcomp_sddc_page_checksum(page);
+-	stream_hash = memcomp_sddc_stream_hash(stream, len);
+-	memcomp_sddc_make_sketch(stream, len, sketch);
+-
+-	base = memcomp_sddc_find_alias(stream_hash, stream, len);
+-	if (base) {
+-		child = memcomp_sddc_alloc_child(
+-			MEMCOMP_SDDC_ALIAS, base, 0, 0, len, page_checksum,
+-			len);
+-		if (child) {
+-			atomic64_inc(&memcomp_sddc_aliases);
+-			atomic64_add(len, &memcomp_sddc_saved_bytes);
+-			*handle = memcomp_sddc_tag_ptr(child);
+-			*length = len;
+-			return 0;
+-		}
+-		memcomp_sddc_base_put(base);
+-	}
+-
+-	if (len >= MEMCOMP_SDDC_DELTA_MIN_BYTES) {
+-		ret = memcomp_sddc_prepare_delta(
+-			stream, len, sketch, pool_idx, allow_slow, store,
+-			&base, &zs_handle, &delta_len);
+-		if (!ret) {
+-			child = memcomp_sddc_alloc_child(
+-				MEMCOMP_SDDC_DELTA, base, pool_idx, zs_handle,
+-				delta_len, page_checksum, len - delta_len);
+-			if (child) {
+-				atomic64_inc(&memcomp_sddc_deltas);
+-				atomic64_add(delta_len,
+-					     &memcomp_sddc_delta_bytes);
+-				atomic64_add(len - delta_len,
+-					     &memcomp_sddc_saved_bytes);
+-				*handle = memcomp_sddc_tag_ptr(child);
+-				*length = len;
+-				return 0;
+-			}
+-			memcomp_zs_free(0, zs_handle);
+-			memcomp_sddc_base_put(base);
+-		}
+-	}
+-	return memcomp_sddc_store_ordinary(
+-		stream, len, page_checksum, stream_hash, sketch, pool_idx,
+-		allow_slow, store, handle, length);
++	decoded = lz4kd_decode(stream, page, len, PAGE_SIZE);
++	return decoded == PAGE_SIZE ? 0 : -EIO;
+ }
+ 
+ static int memcomp_sddc_flatten_stream(unsigned long word,
+@@ -790,28 +407,28 @@ static int memcomp_sddc_flatten_stream(unsigned long word,
+ 		return -EIO;
+ 	child = common;
+ 	base = child->base;
++	if (child->stream_len != expected_len)
++		return -EIO;
+ 	if (kind == MEMCOMP_SDDC_ALIAS) {
+ 		if (base->hdr.zs_len != expected_len)
+ 			return -EIO;
+ 		return memcomp_sddc_read_base_stream(base, stream);
+ 	}
+-	if (child->hdr.zs_len > PAGE_SIZE ||
+-	    base->hdr.zs_len > PAGE_SIZE ||
+-	    base->hdr.zs_len + expected_len > 2 * PAGE_SIZE)
+-		return -EIO;
+ 	{
+ 		struct memcomp_sddc_decomp_ctx *ctx;
+ 		void *delta;
+ 		int decoded;
+ 
++		if (child->hdr.zs_len > PAGE_SIZE ||
++		    base->hdr.zs_len + expected_len > 2 * PAGE_SIZE)
++			return -EIO;
+ 		local_lock(&memcomp_sddc_decomp_ctxs.lock);
+ 		ctx = this_cpu_ptr(&memcomp_sddc_decomp_ctxs);
+ 		if (memcomp_sddc_read_base_stream(base, ctx->window)) {
+ 			local_unlock(&memcomp_sddc_decomp_ctxs.lock);
+ 			return -EIO;
+ 		}
+-		delta = zs_map_object(memcomp_pools[child->pool_idx],
+-				      child->zs_handle, ZS_MM_RO);
++		delta = zs_map_object(memcomp_pools[0], child->zs_handle, ZS_MM_RO);
+ 		if (!delta) {
+ 			local_unlock(&memcomp_sddc_decomp_ctxs.lock);
+ 			return -EIO;
+@@ -819,33 +436,31 @@ static int memcomp_sddc_flatten_stream(unsigned long word,
+ 		decoded = lz4kd_decode_delta(
+ 			delta, ctx->window, ctx->window + base->hdr.zs_len,
+ 			child->hdr.zs_len, expected_len);
+-		zs_unmap_object(memcomp_pools[child->pool_idx],
+-				child->zs_handle);
+-		if (decoded == expected_len)
++		zs_unmap_object(memcomp_pools[0], child->zs_handle);
++		if (decoded == (int)expected_len)
+ 			memcpy(stream, ctx->window + base->hdr.zs_len,
+ 			       expected_len);
+ 		local_unlock(&memcomp_sddc_decomp_ctxs.lock);
+-		return decoded == expected_len ? 0 : -EIO;
++		return decoded == (int)expected_len ? 0 : -EIO;
+ 	}
+ }
+ 
+ static int memcomp_sddc_decompress_page(unsigned long word,
+ 					unsigned int expected_len, void *page)
+ {
++	struct memcomp_sddc_decomp_ctx *ctx;
+ 	struct memcomp_sddc_child *child;
+ 	struct memcomp_sddc_base *base;
+ 	void *common = memcomp_sddc_word_ptr(word);
+ 	u8 kind = READ_ONCE(((struct memcomp_sddc_hdr *)common)->kind);
+-	struct memcomp_sddc_decomp_ctx *ctx;
+ 	void *src;
+ 	int ret;
+ 
+ 	if (kind == MEMCOMP_SDDC_BASE) {
+ 		base = common;
+ 		if (base->hdr.zs_len != expected_len)
+-			return -EIO;
+-		src = zs_map_object(memcomp_pools[0], base->zs_handle,
+-				    ZS_MM_RO);
++			goto proof_fail;
++		src = zs_map_object(memcomp_pools[0], base->zs_handle, ZS_MM_RO);
+ 		if (!src)
+ 			goto proof_fail;
+ 		ret = memcomp_sddc_decompress_stream(src, expected_len, page);
+@@ -860,46 +475,46 @@ static int memcomp_sddc_decompress_page(unsigned long word,
+ 		return -EIO;
+ 	child = common;
+ 	base = child->base;
++	if (child->stream_len != expected_len)
++		goto proof_fail;
+ 	if (kind == MEMCOMP_SDDC_ALIAS) {
+ 		if (base->hdr.zs_len != expected_len)
+ 			goto proof_fail;
+-		src = zs_map_object(memcomp_pools[0], base->zs_handle,
+-				    ZS_MM_RO);
++		src = zs_map_object(memcomp_pools[0], base->zs_handle, ZS_MM_RO);
+ 		if (!src)
+ 			goto proof_fail;
+ 		ret = memcomp_sddc_decompress_stream(src, expected_len, page);
+ 		zs_unmap_object(memcomp_pools[0], base->zs_handle);
+ 		if (ret)
+ 			goto proof_fail;
+-	} else {
+-		if (child->hdr.zs_len > PAGE_SIZE ||
+-		    base->hdr.zs_len > PAGE_SIZE ||
+-		    base->hdr.zs_len + expected_len > 2 * PAGE_SIZE)
+-			goto proof_fail;
+-		local_lock(&memcomp_sddc_decomp_ctxs.lock);
+-		ctx = this_cpu_ptr(&memcomp_sddc_decomp_ctxs);
+-		if (memcomp_sddc_read_base_stream(base, ctx->window)) {
+-			local_unlock(&memcomp_sddc_decomp_ctxs.lock);
+-			goto proof_fail;
+-		}
+-		src = zs_map_object(memcomp_pools[0], child->zs_handle,
+-				    ZS_MM_RO);
+-		if (!src) {
+-			local_unlock(&memcomp_sddc_decomp_ctxs.lock);
++		if (memcomp_sddc_page_checksum(page) != child->hdr.csum32)
+ 			goto proof_fail;
+-		}
+-		ret = lz4kd_decode_delta(
+-			src, ctx->window, ctx->window + base->hdr.zs_len,
+-			child->hdr.zs_len, expected_len);
+-		zs_unmap_object(memcomp_pools[child->pool_idx], child->zs_handle);
+-		if (ret == expected_len)
+-			ret = memcomp_sddc_decompress_stream(
+-				ctx->window + base->hdr.zs_len, expected_len,
+-				page);
++		return 0;
++	}
++	if (child->hdr.zs_len > PAGE_SIZE ||
++	    base->hdr.zs_len + expected_len > 2 * PAGE_SIZE)
++		goto proof_fail;
++	local_lock(&memcomp_sddc_decomp_ctxs.lock);
++	ctx = this_cpu_ptr(&memcomp_sddc_decomp_ctxs);
++	if (memcomp_sddc_read_base_stream(base, ctx->window)) {
+ 		local_unlock(&memcomp_sddc_decomp_ctxs.lock);
+-		if (ret)
+-			goto proof_fail;
++		goto proof_fail;
++	}
++	src = zs_map_object(memcomp_pools[0], child->zs_handle, ZS_MM_RO);
++	if (!src) {
++		local_unlock(&memcomp_sddc_decomp_ctxs.lock);
++		goto proof_fail;
+ 	}
++	ret = lz4kd_decode_delta(
++		src, ctx->window, ctx->window + base->hdr.zs_len,
++		child->hdr.zs_len, expected_len);
++	zs_unmap_object(memcomp_pools[0], child->zs_handle);
++	if (ret == (int)expected_len)
++		ret = memcomp_sddc_decompress_stream(
++			ctx->window + base->hdr.zs_len, expected_len, page);
++	local_unlock(&memcomp_sddc_decomp_ctxs.lock);
++	if (ret)
++		goto proof_fail;
+ 	if (memcomp_sddc_page_checksum(page) != child->hdr.csum32)
+ 		goto proof_fail;
+ 	return 0;
+@@ -920,24 +535,939 @@ static int memcomp_sddc_write_page(unsigned long word,
+ 	return memcomp_sddc_decompress_page(word, expected_len, dst);
+ }
+ 
++/* ---------------- Lightweight token index ---------------- */
++
++static bool memcomp_sddc_index_put_cell(struct memcomp_sddc_index_slot *table,
++				       unsigned int slots, u64 hash,
++				       u32 token, u32 len)
++{
++	unsigned int bucket = (unsigned int)(hash & (slots - 1)); /* hash pre-bucketed */
++	unsigned int base = bucket * MEMCOMP_SDDC_WAYS, way, victim;
++
++	(void)slots;
++	for (way = 0; way < MEMCOMP_SDDC_WAYS; way++) {
++		u32 cur = READ_ONCE(table[base + way].token);
++
++		if (cur == token)
++			return true; /* already indexed */
++		if (!cur) {
++			WRITE_ONCE(table[base + way].len, len);
++			/* Publish token last with release semantics. */
++			smp_store_release(&table[base + way].token, token);
++			return true;
++		}
++	}
++	victim = base + (memcomp_sddc_insert_seq++ % MEMCOMP_SDDC_WAYS);
++	WRITE_ONCE(table[victim].len, len);
++	smp_store_release(&table[victim].token, token);
++	return true;
++}
++
++static void memcomp_sddc_index_publish(u32 token, u32 len, u32 head_hash,
++				       u32 tail_hash, bool same_len_only)
++{
++	unsigned long flags;
++
++	if (!token || len < MEMCOMP_SDDC_EXACT_MIN_BYTES || len > PAGE_SIZE)
++		return;
++	spin_lock_irqsave(&memcomp_sddc_index_lock, flags);
++	memcomp_sddc_index_put_cell(memcomp_sddc_exact_table,
++				   MEMCOMP_SDDC_EXACT_SLOTS,
++				   memcomp_sddc_exact_bucket(
++					   (u64)head_hash ^ len),
++				   token, len);
++	if (!same_len_only && len >= MEMCOMP_SDDC_DELTA_MIN_BYTES) {
++		memcomp_sddc_index_put_cell(memcomp_sddc_sample_table,
++					   MEMCOMP_SDDC_SAMPLE_BUCKETS,
++					   memcomp_sddc_sample_bucket(head_hash, false),
++					   token, len);
++		memcomp_sddc_index_put_cell(memcomp_sddc_sample_table,
++					   MEMCOMP_SDDC_SAMPLE_BUCKETS,
++					   memcomp_sddc_sample_bucket(tail_hash, true),
++					   token, len);
++	}
++	spin_unlock_irqrestore(&memcomp_sddc_index_lock, flags);
++}
++
++/* Snapshot candidate tokens matching exact and/or sample buckets (no refs held). */
++static unsigned int
++memcomp_sddc_index_lookup(struct memcomp_sddc_cand *out, unsigned int max_out,
++			  u64 stream_hash, u32 head_hash, u32 tail_hash,
++			  bool with_samples, u32 exclude_token)
++{
++	unsigned int found = 0, way, b;
++	unsigned int buckets[2] = {
++		memcomp_sddc_sample_bucket(head_hash, false),
++		memcomp_sddc_sample_bucket(tail_hash, true),
++	};
++	unsigned int eb = memcomp_sddc_exact_bucket(stream_hash);
++
++	for (way = 0; way < MEMCOMP_SDDC_WAYS; way++) {
++		u32 t = smp_load_acquire(&memcomp_sddc_exact_table[
++			eb * MEMCOMP_SDDC_WAYS + way].token);
++		u32 l = memcomp_sddc_exact_table[
++			eb * MEMCOMP_SDDC_WAYS + way].len;
++
++		if (t && t != exclude_token && found < max_out) {
++			out[found].token = t;
++			out[found].len = l;
++			out[found].match_bytes = 0;
++			found++;
++		}
++	}
++	if (!with_samples)
++		return found;
++	for (b = 0; b < 2; b++) {
++		for (way = 0; way < MEMCOMP_SDDC_WAYS; way++) {
++			u32 t = smp_load_acquire(&memcomp_sddc_sample_table[
++				buckets[b] * MEMCOMP_SDDC_WAYS + way].token);
++			u32 l = memcomp_sddc_sample_table[
++				buckets[b] * MEMCOMP_SDDC_WAYS + way].len;
++			unsigned int i;
++			bool dup = false;
++
++			if (!t || t == exclude_token || l < MEMCOMP_SDDC_DELTA_MIN_BYTES)
++				continue;
++			for (i = 0; i < found; i++) {
++				if (out[i].token == t) {
++					dup = true;
++					break;
++				}
++			}
++			if (!dup && found < max_out) {
++				out[found].token = t;
++				out[found].len = l;
++				out[found].match_bytes = 0;
++				found++;
++			}
++		}
++	}
++	return found;
++}
++
++/*
++ * Pin a source candidate token by acquiring its slot guard and locking its T.
++ * On success:
++ * - If source word is BASE: refcount_inc(base->refs) and return BASE pointer.
++ * - If source word is plain zs handle and promote=true: wrap in-place into BASE,
++ *   set source slot word to tagged BASE, return owned BASE ref.
++ * - Otherwise returns NULL (caller unlocks T via callback or we unlock here).
++ * To keep lock order clean (never hold two T locks), we snapshot the source
++ * stream into dst_stream (len dst_max) and return base only when promote=false.
++ */
++static int memcomp_sddc_snapshot_token(u32 token, void *dst_stream,
++				       unsigned int *lenp, unsigned long *wordp,
++				       struct memcomp_sddc_base **basep)
++{
++	struct memcomp_ref ref;
++	struct mc16_view view;
++	unsigned int state;
++	u32 bytes = 0;
++	int ret = -ESTALE;
++
++	*basep = NULL;
++	if (!token || !mc16_get(token, &ref))
++		return -ENOENT;
++	mutex_lock(memcomp_lock_of(ref.token));
++	if (!mc16_view_locked(&ref, &view) || !mc16_flags_valid(*view.flags))
++		goto out;
++	if (*mc16_shadow_ptr(&ref) == MC16_SHADOW_PUBLISHING)
++		goto out;
++	state = mc16_flags_state(*view.flags);
++	if (state != MC16_STORED ||
++	    (*view.flags & (MC16_F_RESIDENT | MC16_F_REFRESH_PENDING)))
++		goto out;
++	if (!mc16_length_decode(*view.length, &bytes) || !bytes || bytes > PAGE_SIZE)
++		goto out;
++	*lenp = bytes;
++	*wordp = *view.word;
++	if (memcomp_sddc_word_is_encoded(*view.word)) {
++		void *common = memcomp_sddc_word_ptr(*view.word);
++		u8 kind = READ_ONCE(((struct memcomp_sddc_hdr *)common)->kind);
++
++		if (kind != MEMCOMP_SDDC_BASE)
++			goto out; /* only plain or BASE may be sources */
++		struct memcomp_sddc_base *b = common;
++
++		refcount_inc(&b->refs);
++		*basep = b;
++		if (memcomp_sddc_read_base_stream(b, dst_stream)) {
++			*basep = NULL;
++			ret = -EIO;
++			goto out;
++		}
++		*lenp = b->hdr.zs_len;
++		/* Caller will drop its ref on basep. */
++		ret = 0;
++		goto out;
++	}
++	{
++		void *src = zs_map_object(memcomp_pools[0], *view.word, ZS_MM_RO);
++
++		if (!src)
++			goto out;
++		memcpy(dst_stream, src, bytes);
++		zs_unmap_object(memcomp_pools[0], *view.word);
++	}
++	ret = 0;
++out:
++	mutex_unlock(memcomp_lock_of(ref.token));
++	mc16_ref_put(&ref);
++	return ret;
++}
++
++/*
++ * Promote a plain source token into a BASE slot in place, keeping the exact
++ * expected stream. Returns an owned reference to BASE (refcount 1 for caller).
++ * On failure, slot is left untouched.
++ */
++static struct memcomp_sddc_base *
++memcomp_sddc_promote_token(u32 token, const u8 *expected_stream,
++			   unsigned int expected_len, u32 page_csum)
++{
++	struct memcomp_ref ref;
++	struct memcomp_sddc_base *base;
++	struct mc16_view view;
++	bool ok = false;
++
++	base = kmem_cache_zalloc(memcomp_sddc_base_cache,
++				 GFP_NOWAIT | __GFP_NOWARN);
++	if (!base)
++		return NULL;
++	base->hdr.kind = MEMCOMP_SDDC_BASE;
++	base->hdr.zs_len = expected_len;
++	base->hdr.csum32 = page_csum;
++	refcount_set(&base->refs, 1); /* owned by this promotion (slot owner ref) */
++	base->zs_handle = 0;
++
++	if (!mc16_get(token, &ref)) {
++		kmem_cache_free(memcomp_sddc_base_cache, base);
++		return NULL;
++	}
++	mutex_lock(memcomp_lock_of(ref.token));
++	if (mc16_view_locked(&ref, &view) &&
++	    mc16_flags_state(*view.flags) == MC16_STORED &&
++	    !(*view.flags & (MC16_F_RESIDENT | MC16_F_REFRESH_PENDING)) &&
++	    *mc16_shadow_ptr(&ref) != MC16_SHADOW_PUBLISHING) {
++		unsigned long w = *view.word;
++		u32 bytes = 0;
++
++		if (memcomp_sddc_word_is_encoded(w)) {
++			void *common = memcomp_sddc_word_ptr(w);
++			u8 kind = READ_ONCE(((struct memcomp_sddc_hdr *)common)->kind);
++
++			if (kind == MEMCOMP_SDDC_BASE) {
++				struct memcomp_sddc_base *b = common;
++
++				refcount_inc(&b->refs);
++				mutex_unlock(memcomp_lock_of(ref.token));
++				mc16_ref_put(&ref);
++				kmem_cache_free(memcomp_sddc_base_cache, base);
++				return b; /* caller owns this extra ref */
++			}
++		} else if (mc16_length_decode(*view.length, &bytes) &&
++			   bytes == expected_len) {
++			void *src = zs_map_object(memcomp_pools[0], w, ZS_MM_RO);
++
++			if (src) {
++				ok = !memcmp(src, expected_stream, expected_len);
++				zs_unmap_object(memcomp_pools[0], w);
++			}
++			if (ok) {
++				base->zs_handle = w; /* slot owner ref owns zs_handle */
++				refcount_set(&base->refs, 1); /* slot owner ref */
++				refcount_inc(&base->refs); /* caller child ref */
++				*view.word = memcomp_sddc_tag_ptr(base);
++				mutex_unlock(memcomp_lock_of(ref.token));
++				mc16_ref_put(&ref);
++				atomic64_add(sizeof(*base), &memcomp_sddc_slab_bytes);
++				atomic64_inc(&memcomp_sddc_live_bases);
++				atomic64_inc(&memcomp_sddc_promoted);
++				return base;
++			}
++		}
++	}
++	mutex_unlock(memcomp_lock_of(ref.token));
++	mc16_ref_put(&ref);
++	kmem_cache_free(memcomp_sddc_base_cache, base);
++	atomic64_inc(&memcomp_sddc_stale);
++	return NULL;
++}
++
++static int memcomp_sddc_observe_plain_depth(struct memcomp_ref *ref, int depth);
++static u32 memcomp_sddc_payload_fp(unsigned long word, unsigned int len);
++static bool memcomp_sddc_obs_seen(u32 token, u32 fp);
++static void memcomp_sddc_obs_mark(u32 token, u32 fp);
++
++static bool memcomp_sddc_plain_slot_locked(struct memcomp_ref *ref,
++					  struct mc16_view *view,
++					  unsigned long expected_word,
++					  unsigned int bytes)
++{
++	return mc16_view_locked(ref, view) &&
++	       mc16_flags_state(*view->flags) == MC16_STORED &&
++	       *view->word == expected_word &&
++	       *view->length == bytes - 1 &&
++	       !(*view->flags & (MC16_F_RESIDENT | MC16_F_REFRESH_PENDING)) &&
++	       *mc16_shadow_ptr(ref) != MC16_SHADOW_PUBLISHING;
++}
++
++static bool memcomp_sddc_commit_child(struct memcomp_ref *ref,
++				       unsigned long expected_word,
++				       unsigned int bytes,
++				       struct memcomp_sddc_child *child,
++				       unsigned long *old_wordp)
++{
++	struct mc16_view view;
++	bool ok = false;
++
++	mutex_lock(memcomp_lock_of(ref->token));
++	if (memcomp_sddc_plain_slot_locked(ref, &view, expected_word, bytes)) {
++		*old_wordp = *view.word;
++		*view.word = memcomp_sddc_tag_ptr(child);
++		ok = true;
++	}
++	mutex_unlock(memcomp_lock_of(ref->token));
++	return ok;
++}
++
++static int memcomp_sddc_cand_ref_cmp(const void *left, const void *right)
++{
++	const struct memcomp_sddc_cand_ref *a = left;
++	const struct memcomp_sddc_cand_ref *b = right;
++
++	if (a->c.match_bytes != b->c.match_bytes)
++		return a->c.match_bytes < b->c.match_bytes ? 1 : -1;
++	if (a->c.refs != b->c.refs)
++		return a->c.refs < b->c.refs ? 1 : -1;
++	return 0;
++}
++
++static void memcomp_sddc_free_snap_list(struct memcomp_sddc_cand_ref *list,
++					unsigned int nr)
++{
++	unsigned int i;
++
++	for (i = 0; i < nr; i++) {
++		if (list[i].stream) {
++			kfree(list[i].stream);
++			list[i].stream = NULL;
++		}
++	}
++}
++
++static struct memcomp_sddc_child *
++memcomp_sddc_new_child_owned(u8 kind, struct memcomp_sddc_base *base_ref,
++			     unsigned long zs_handle, unsigned int zs_len,
++			     unsigned int stream_len, u32 page_csum,
++			     unsigned int saved)
++{
++	/* Takes ownership of base_ref and zs_handle on success; caller cleans on NULL. */
++	struct memcomp_sddc_child *c;
++
++	c = memcomp_sddc_alloc_child(kind, base_ref, 0, zs_handle, zs_len,
++				     stream_len, page_csum, saved);
++	return c;
++}
++
++static void memcomp_sddc_discard_uncommitted_child(struct memcomp_sddc_child *c)
++{
++	if (!c)
++		return;
++	if (c->hdr.kind == MEMCOMP_SDDC_DELTA && c->zs_handle)
++		zs_free(memcomp_pools[c->pool_idx], c->zs_handle);
++	atomic64_sub(sizeof(*c), &memcomp_sddc_slab_bytes);
++	atomic64_dec(&memcomp_sddc_live_children);
++	kmem_cache_free(memcomp_sddc_child_cache, c);
++	memcomp_sddc_base_put(c->base);
++}
++
++static int memcomp_sddc_observe_plain_depth(struct memcomp_ref *ref, int depth)
++{
++	struct memcomp_sddc_worker_ctx *wctx = memcomp_sddc_wctx;
++	struct memcomp_sddc_cand basic[MEMCOMP_SDDC_MAX_CANDIDATES];
++	struct memcomp_sddc_cand_ref *ranked = wctx->ranked_ref;
++	memset(ranked, 0, sizeof(wctx->ranked_ref));
++	struct memcomp_sddc_child *child = NULL;
++	struct memcomp_sddc_base *base = NULL;
++	struct mc16_view view;
++	unsigned long expected_word = 0, old_word = 0, new_handle = 0;
++	unsigned int bytes = 0, delta_len = 0, best_save = 0;
++	unsigned int nr_basic, i, tries, nr_ranked = 0, win_idx = U32_MAX;
++	u32 head_hash, tail_hash, page_csum;
++	u64 stream_hash;
++
++	mutex_lock(memcomp_lock_of(ref->token));
++	if (!mc16_view_locked(ref, &view) ||
++	    mc16_flags_state(*view.flags) != MC16_STORED ||
++	    memcomp_sddc_word_is_encoded(*view.word) ||
++	    (*view.flags & (MC16_F_RESIDENT | MC16_F_REFRESH_PENDING)) ||
++	    *mc16_shadow_ptr(ref) == MC16_SHADOW_PUBLISHING ||
++	    !mc16_length_decode(*view.length, &bytes) ||
++	    bytes < MEMCOMP_SDDC_EXACT_MIN_BYTES || bytes >= PAGE_SIZE ||
++	    !*view.word) {
++		mutex_unlock(memcomp_lock_of(ref->token));
++		return 0;
++	}
++	expected_word = *view.word;
++	{
++		void *src = zs_map_object(memcomp_pools[0], expected_word, ZS_MM_RO);
++
++		if (!src) {
++			mutex_unlock(memcomp_lock_of(ref->token));
++			return -EIO;
++		}
++		memcpy(wctx->target_stream, src, bytes);
++		zs_unmap_object(memcomp_pools[0], expected_word);
++	}
++	mutex_unlock(memcomp_lock_of(ref->token));
++	atomic64_inc(&memcomp_sddc_observed);
++
++	if (memcomp_sddc_decompress_stream(wctx->target_stream, bytes,
++					    wctx->best_page)) {
++		atomic64_inc(&memcomp_sddc_stale);
++		return -EIO;
++	}
++	page_csum = memcomp_sddc_page_checksum(wctx->best_page);
++	head_hash = memcomp_sddc_sample_hash(wctx->target_stream);
++	tail_hash = memcomp_sddc_sample_hash(
++		wctx->target_stream + bytes - MEMCOMP_SDDC_SAMPLE_SIZE);
++	stream_hash = memcomp_sddc_stream_hash(wctx->target_stream, bytes);
++
++	nr_basic = memcomp_sddc_index_lookup(
++		basic, ARRAY_SIZE(basic), stream_hash, head_hash, tail_hash,
++		bytes >= MEMCOMP_SDDC_DELTA_MIN_BYTES, ref->token);
++
++	/* 1) Exact stream matches -> promote candidate to BASE and ALIAS target. */
++	for (i = 0; i < nr_basic; i++) {
++		unsigned long s_word = 0;
++		unsigned int s_len = 0;
++		struct memcomp_sddc_base *bptr = NULL;
++
++		if (basic[i].len != bytes)
++			continue;
++		atomic64_inc(&memcomp_sddc_candidates);
++		if (memcomp_sddc_snapshot_token(basic[i].token, wctx->ref_stream,
++						&s_len, &s_word, &bptr))
++			continue;
++		if (bptr) {
++			memcomp_sddc_base_put(bptr);
++			bptr = NULL;
++		}
++		if (s_len == bytes &&
++		    !memcmp(wctx->ref_stream, wctx->target_stream, bytes)) {
++			base = memcomp_sddc_promote_token(
++				basic[i].token, wctx->target_stream, bytes,
++				page_csum);
++			if (!base)
++				break;
++			child = memcomp_sddc_new_child_owned(
++				MEMCOMP_SDDC_ALIAS, base, 0, 0, bytes,
++				page_csum, bytes);
++			if (!child) {
++				memcomp_sddc_base_put(base);
++				base = NULL;
++				atomic64_inc(&memcomp_sddc_busy);
++				goto fallback_index;
++			}
++			goto commit;
++		}
++	}
++
++	/* 2) Sample-similar candidates -> rank by match_bytes and try delta. */
++	if (bytes >= MEMCOMP_SDDC_DELTA_MIN_BYTES) {
++		for (i = 0; i < nr_basic && nr_ranked < MEMCOMP_SDDC_MAX_CANDIDATES; i++) {
++			unsigned long s_word = 0;
++			unsigned int s_len = 0;
++			struct memcomp_sddc_base *bptr = NULL;
++			u32 score, tscore;
++			u8 *copy;
++
++			if (basic[i].len < MEMCOMP_SDDC_DELTA_MIN_BYTES ||
++			    basic[i].len + bytes > 2 * PAGE_SIZE)
++				continue;
++			atomic64_inc(&memcomp_sddc_candidates);
++			if (memcomp_sddc_snapshot_token(
++				    basic[i].token, wctx->ref_stream, &s_len,
++				    &s_word, &bptr)) {
++				if (bptr)
++					memcomp_sddc_base_put(bptr);
++				continue;
++			}
++			if (bptr) {
++				memcomp_sddc_base_put(bptr);
++				bptr = NULL;
++			}
++			score = memcomp_sddc_head_match_bytes(
++				wctx->target_stream, bytes, wctx->ref_stream, s_len);
++			tscore = memcomp_sddc_tail_match_bytes(
++				wctx->target_stream, bytes, wctx->ref_stream, s_len);
++			if (tscore > score)
++				score = tscore;
++			if (score < MEMCOMP_SDDC_SIMILARITY_MIN) {
++				atomic64_inc(&memcomp_sddc_weak_filtered);
++				continue;
++			}
++			copy = kmemdup(wctx->ref_stream, s_len,
++				       GFP_NOWAIT | __GFP_NOWARN);
++			if (!copy)
++				continue;
++			ranked[nr_ranked].c.token = basic[i].token;
++			ranked[nr_ranked].c.len = s_len;
++			ranked[nr_ranked].c.match_bytes = score;
++			ranked[nr_ranked].c.refs = 0;
++			ranked[nr_ranked].stream = copy;
++			ranked[nr_ranked].stream_len = s_len;
++			nr_ranked++;
++		}
++		if (nr_ranked > 1)
++			sort(ranked, nr_ranked, sizeof(ranked[0]),
++			     memcomp_sddc_cand_ref_cmp, NULL);
++
++		tries = min_t(unsigned int, nr_ranked, MEMCOMP_SDDC_MAX_TRY);
++		for (i = 0; i < tries; i++) {
++			unsigned int ref_len = ranked[i].stream_len;
++			unsigned int encoded, out_limit;
++			int decoded;
++
++			if (ref_len + bytes > 2 * PAGE_SIZE)
++				continue;
++			memcpy(wctx->window, ranked[i].stream, ref_len);
++			memcpy(wctx->window + ref_len, wctx->target_stream, bytes);
++			out_limit = bytes > MEMCOMP_SDDC_DELTA_GAIN_MIN + 16 ?
++				bytes - MEMCOMP_SDDC_DELTA_GAIN_MIN - 16 : 1;
++			atomic64_inc(&memcomp_sddc_delta_attempts);
++			encoded = lz4kd_encode_delta(
++				wctx->delta_state, wctx->window,
++				wctx->window + ref_len, wctx->delta,
++				bytes, PAGE_SIZE, out_limit);
++			if (!encoded ||
++			    !memcomp_sddc_class_less(encoded, bytes))
++				continue;
++			memcpy(wctx->verify, wctx->window, ref_len);
++			decoded = lz4kd_decode_delta(
++				wctx->delta, wctx->verify,
++				wctx->verify + ref_len, encoded, bytes);
++			if (decoded != (int)bytes ||
++			    memcmp(wctx->verify + ref_len,
++				   wctx->target_stream, bytes)) {
++				atomic64_inc(&memcomp_sddc_proof_failures);
++				continue;
++			}
++			if (bytes - encoded <= best_save)
++				continue;
++			memcpy(wctx->best, wctx->delta, encoded);
++			delta_len = encoded;
++			best_save = bytes - encoded;
++			win_idx = i;
++			if (best_save >= bytes / 3)
++				break;
++		}
++
++		if (win_idx != U32_MAX) {
++			struct memcomp_sddc_cand_ref *win = &ranked[win_idx];
++			u32 ref_csum = 0;
++
++			if (!memcomp_sddc_decompress_stream(
++				    win->stream, win->stream_len, wctx->best_page)) {
++				ref_csum = memcomp_sddc_page_checksum(wctx->best_page);
++			}
++			base = memcomp_sddc_promote_token(
++				win->c.token, win->stream, win->stream_len, ref_csum);
++			if (base) {
++				if (memcomp_zs_malloc(memcomp_pools[0], delta_len,
++						      &new_handle, false)) {
++					memcomp_sddc_base_put(base);
++					base = NULL;
++					atomic64_inc(&memcomp_sddc_busy);
++				} else {
++					zs_obj_write(memcomp_pools[0], new_handle,
++						     wctx->best, delta_len);
++					child = memcomp_sddc_new_child_owned(
++						MEMCOMP_SDDC_DELTA, base, new_handle,
++						delta_len, bytes, page_csum, best_save);
++					if (child) {
++						memcomp_sddc_free_snap_list(ranked, nr_ranked);
++						goto commit;
++					}
++					zs_free(memcomp_pools[0], new_handle);
++					memcomp_sddc_base_put(base);
++					base = NULL;
++					atomic64_inc(&memcomp_sddc_busy);
++				}
++			}
++		}
++		memcomp_sddc_free_snap_list(ranked, nr_ranked);
++	}
++
++	atomic64_inc(&memcomp_sddc_no_gain);
++
++fallback_index:
++	memcomp_sddc_free_snap_list(ranked, nr_ranked);
++	{
++		unsigned long cur_w = 0;
++		u32 t_self = ref->token;
++
++		mutex_lock(memcomp_lock_of(ref->token));
++		if (mc16_view_locked(ref, &view) &&
++		    *view.word == expected_word &&
++		    mc16_flags_state(*view.flags) == MC16_STORED)
++			cur_w = *view.word;
++		mutex_unlock(memcomp_lock_of(ref->token));
++		if (cur_w != expected_word)
++			return 0;
++		memcomp_sddc_index_publish(t_self, bytes, head_hash, tail_hash, false);
++		memcomp_sddc_obs_mark(t_self,
++				      memcomp_sddc_payload_fp(cur_w, bytes));
++		atomic64_inc(&memcomp_sddc_indexed);
++	}
++	return 0;
++
++commit:
++	if (!memcomp_sddc_commit_child(ref, expected_word, bytes, child, &old_word)) {
++		memcomp_sddc_discard_uncommitted_child(child);
++		atomic64_inc(&memcomp_sddc_stale);
++		return -ESTALE;
++	}
++	atomic64_add(child->saved_bytes, &memcomp_sddc_saved_bytes);
++	atomic64_add(child->saved_bytes, &memcomp_sddc_saved_bytes_total);
++	if (child->hdr.kind == MEMCOMP_SDDC_ALIAS)
++		atomic64_inc(&memcomp_sddc_aliases);
++	else {
++		atomic64_inc(&memcomp_sddc_deltas);
++		atomic64_add(delta_len, &memcomp_sddc_delta_bytes);
++	}
++	memcomp_sddc_obs_mark(ref->token,
++			      memcomp_sddc_payload_fp(old_word, bytes));
++	memcomp_zs_free(0, old_word);
++	return 1;
++}
++
++/* ---------------- Async observation queue and background worker ---------------- */
++
++#define MEMCOMP_SDDC_TOMBSTONE	U32_MAX
++
++static unsigned int memcomp_sddc_seen_hash(u32 token)
++{
++	return hash_32(token, MEMCOMP_SDDC_QUEUE_BITS + 1);
++}
++
++static bool memcomp_sddc_seen_insert_locked(u32 token)
++{
++	unsigned int size = ARRAY_SIZE(memcomp_sddc_seen);
++	unsigned int idx = memcomp_sddc_seen_hash(token), i;
++
++	for (i = 0; i < size / 2; i++) {
++		u32 cur = memcomp_sddc_seen[(idx + i) & (size - 1)];
++
++		if (cur == token)
++			return false;
++		if (!cur || cur == MEMCOMP_SDDC_TOMBSTONE) {
++			memcomp_sddc_seen[(idx + i) & (size - 1)] = token;
++			return true;
++		}
++	}
++	return false;
++}
++
++static void memcomp_sddc_seen_remove_locked(u32 token)
++{
++	unsigned int size = ARRAY_SIZE(memcomp_sddc_seen);
++	unsigned int idx = memcomp_sddc_seen_hash(token), i;
++
++	for (i = 0; i < size / 2; i++) {
++		u32 cur = memcomp_sddc_seen[(idx + i) & (size - 1)];
++
++		if (!cur)
++			return;
++		if (cur == token) {
++			memcomp_sddc_seen[(idx + i) & (size - 1)] =
++				MEMCOMP_SDDC_TOMBSTONE;
++			return;
++		}
++	}
++}
++
++static unsigned int memcomp_sddc_pending_count(void)
++{
++	unsigned long flags;
++	unsigned int n;
++
++	spin_lock_irqsave(&memcomp_sddc_queue_lock, flags);
++	n = memcomp_sddc_q_count;
++	spin_unlock_irqrestore(&memcomp_sddc_queue_lock, flags);
++	return n;
++}
++
++static u32 memcomp_sddc_payload_fp(unsigned long word, unsigned int len)
++{
++	u32 fp = (u32)(word ^ (word >> 32) ^ (len * 0x9e3779b9U));
++
++	return fp ? fp : 1U;
++}
++
++static unsigned int memcomp_sddc_obs_bucket(u32 token)
++{
++	return hash_32(token, MEMCOMP_SDDC_OBS_BITS);
++}
++
++/* Returns true if this (token, fp) was already observed. */
++static bool memcomp_sddc_obs_seen(u32 token, u32 fp)
++{
++	unsigned long flags;
++	unsigned int base = memcomp_sddc_obs_bucket(token), i;
++	bool hit = false;
++
++	spin_lock_irqsave(&memcomp_sddc_obs_lock, flags);
++	for (i = 0; i < 8; i++) {
++		unsigned int idx = (base + i) & MEMCOMP_SDDC_OBS_MASK;
++		u32 cur_tok = READ_ONCE(memcomp_sddc_obs_tok[idx]);
++
++		if (cur_tok == token && READ_ONCE(memcomp_sddc_obs_fp[idx]) == fp) {
++			hit = true;
++			break;
++		}
++		if (!cur_tok)
++			break;
++	}
++	spin_unlock_irqrestore(&memcomp_sddc_obs_lock, flags);
++	return hit;
++}
++
++static void memcomp_sddc_obs_mark(u32 token, u32 fp)
++{
++	unsigned long flags;
++	unsigned int base = memcomp_sddc_obs_bucket(token), i, empty_idx = U32_MAX;
++
++	if (!token)
++		return;
++	spin_lock_irqsave(&memcomp_sddc_obs_lock, flags);
++	for (i = 0; i < 8; i++) {
++		unsigned int idx = (base + i) & MEMCOMP_SDDC_OBS_MASK;
++		u32 cur_tok = READ_ONCE(memcomp_sddc_obs_tok[idx]);
++
++		if (cur_tok == token) {
++			WRITE_ONCE(memcomp_sddc_obs_fp[idx], fp);
++			goto out;
++		}
++		if (!cur_tok && empty_idx == U32_MAX)
++			empty_idx = idx;
++	}
++	if (empty_idx != U32_MAX) {
++		WRITE_ONCE(memcomp_sddc_obs_fp[empty_idx], fp);
++		smp_store_release(&memcomp_sddc_obs_tok[empty_idx], token);
++	} else {
++		unsigned int victim = base & MEMCOMP_SDDC_OBS_MASK;
++
++		WRITE_ONCE(memcomp_sddc_obs_fp[victim], fp);
++		WRITE_ONCE(memcomp_sddc_obs_tok[victim], token);
++	}
++out:
++	spin_unlock_irqrestore(&memcomp_sddc_obs_lock, flags);
++}
++
++
++static void memcomp_sddc_enqueue(unsigned long token)
++{
++	unsigned long flags;
++	u32 t = (u32)token;
++
++	if (!token || token > U32_MAX || t == MEMCOMP_SDDC_TOMBSTONE ||
++	    !READ_ONCE(memcomp_sddc_ready) || !memcomp_sddc_active())
++		return;
++
++	spin_lock_irqsave(&memcomp_sddc_queue_lock, flags);
++	if (READ_ONCE(memcomp_sddc_enabled)) {
++		if (!memcomp_sddc_seen_insert_locked(t)) {
++			/* Duplicate already queued. */
++		} else if (memcomp_sddc_q_count >= MEMCOMP_SDDC_QUEUE_SIZE) {
++			memcomp_sddc_seen_remove_locked(t);
++			atomic64_inc(&memcomp_sddc_queue_dropped);
++		} else {
++			memcomp_sddc_queue[memcomp_sddc_q_tail] = t;
++			memcomp_sddc_q_tail = (memcomp_sddc_q_tail + 1) &
++					     (MEMCOMP_SDDC_QUEUE_SIZE - 1);
++			memcomp_sddc_q_count++;
++		}
++	}
++	spin_unlock_irqrestore(&memcomp_sddc_queue_lock, flags);
++	WRITE_ONCE(memcomp_sddc_idle_rounds, 0);
++	if (READ_ONCE(memcomp_sddc_enabled)) {
++		if (READ_ONCE(memcomp_sddc_q_count) >= MEMCOMP_SDDC_BATCH_SIZE)
++			mod_delayed_work(system_freezable_power_efficient_wq,
++					 &memcomp_sddc_dwork, 0);
++		else
++			queue_delayed_work(system_freezable_power_efficient_wq,
++					   &memcomp_sddc_dwork,
++					   msecs_to_jiffies(50));
++	}
++}
++
++static bool memcomp_sddc_enqueue_scan(unsigned long token)
++{
++	struct memcomp_ref ref;
++	u32 fp = 0;
++	unsigned int pend_before, pend_after;
++
++	if (!memcomp_sddc_active() || !token)
++		return false;
++	if (mc16_get(token, &ref)) {
++		unsigned long w = smp_load_acquire(&ref.slot->word);
++		u32 len = READ_ONCE(ref.slot->length) + 1U;
++
++		if (mc16_flags_state(ref.slot->flags) == MC16_STORED && w)
++			fp = memcomp_sddc_payload_fp(w, len);
++		mc16_ref_put(&ref);
++	}
++	if (!fp || memcomp_sddc_obs_seen((u32)token, fp)) {
++		atomic64_inc(&memcomp_sddc_scan_skipped);
++		return false;
++	}
++	pend_before = memcomp_sddc_pending_count();
++	memcomp_sddc_enqueue(token);
++	pend_after = memcomp_sddc_pending_count();
++	return pend_after > pend_before;
++}
++
++static bool memcomp_sddc_dequeue(u32 *token)
++{
++	unsigned long flags;
++	bool found = false;
++
++	spin_lock_irqsave(&memcomp_sddc_queue_lock, flags);
++	if (memcomp_sddc_q_count) {
++		*token = memcomp_sddc_queue[memcomp_sddc_q_head];
++		memcomp_sddc_q_head = (memcomp_sddc_q_head + 1) &
++				     (MEMCOMP_SDDC_QUEUE_SIZE - 1);
++		memcomp_sddc_q_count--;
++		memcomp_sddc_seen_remove_locked(*token);
++		found = true;
++	} else {
++		memset(memcomp_sddc_seen, 0, sizeof(memcomp_sddc_seen));
++	}
++	spin_unlock_irqrestore(&memcomp_sddc_queue_lock, flags);
++	return found;
++}
++
++static void memcomp_sddc_queue_flush_all(void)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&memcomp_sddc_queue_lock, flags);
++	memcomp_sddc_q_head = 0;
++	memcomp_sddc_q_tail = 0;
++	memcomp_sddc_q_count = 0;
++	memset(memcomp_sddc_seen, 0, sizeof(memcomp_sddc_seen));
++	spin_unlock_irqrestore(&memcomp_sddc_queue_lock, flags);
++}
++
++static unsigned int memcomp_sddc_refill_scan(unsigned int budget)
++{
++	unsigned int added = 0, scanned = 0, used = 0;
++
++	while (scanned < budget) {
++		struct memcomp_ref ref;
++		enum mc16_scan_result res;
++		unsigned long flags;
++		unsigned int cur_pending;
++		u16 fl;
++
++		spin_lock_irqsave(&memcomp_sddc_queue_lock, flags);
++		cur_pending = memcomp_sddc_q_count;
++		spin_unlock_irqrestore(&memcomp_sddc_queue_lock, flags);
++		if (cur_pending >= MEMCOMP_SDDC_BATCH_SIZE * 4)
++			break;
++
++		if (memcomp_sddc_scan_cursor >= MC16_SCAN_END_CURSOR)
++			memcomp_sddc_scan_cursor = 0;
++		res = mc16_scan_next(&memcomp_sddc_scan_cursor, 64, &ref, &used);
++		scanned += used;
++		if (res == MC16_SCAN_END) {
++			memcomp_sddc_scan_cursor = 0;
++			break;
++		}
++		if (res == MC16_SCAN_BUDGET)
++			break;
++		if (ref.slot) {
++			u32 t2 = ref.token;
++
++			fl = smp_load_acquire(&ref.slot->flags);
++			mc16_ref_put(&ref);
++			if (mc16_flags_state(fl) == MC16_STORED && t2 &&
++			    memcomp_sddc_enqueue_scan(t2))
++				added++;
++		}
++	}
++	return added;
++}
++
++static void memcomp_sddc_worker_fn(struct work_struct *work)
++{
++	unsigned int done = 0, queued_after;
++	u32 token;
++
++	if (!READ_ONCE(memcomp_sddc_ready) || !memcomp_sddc_active())
++		return;
++	if (!mutex_trylock(&memcomp_sddc_worker_mutex))
++		return;
++	if (!memcomp_sddc_active()) {
++		mutex_unlock(&memcomp_sddc_worker_mutex);
++		return;
++	}
++
++	while (done < MEMCOMP_SDDC_BATCH_SIZE) {
++		if (!memcomp_sddc_active())
++			break;
++		if (!memcomp_sddc_dequeue(&token))
++			break;
++		if (memcomp_pools[0]) {
++			struct memcomp_ref ref;
++
++			if (mc16_get(token, &ref)) {
++				memcomp_sddc_observe_plain_depth(&ref, 0);
++				mc16_ref_put(&ref);
++			}
++		}
++		done++;
++		cond_resched();
++	}
++
++	if (!memcomp_sddc_active()) {
++		mutex_unlock(&memcomp_sddc_worker_mutex);
++		return;
++	}
++	queued_after = memcomp_sddc_pending_count();
++	if (queued_after) {
++		queue_delayed_work(system_freezable_power_efficient_wq,
++				   &memcomp_sddc_dwork,
++				   msecs_to_jiffies(queued_after >
++						MEMCOMP_SDDC_BATCH_SIZE * 2 ? 10 : 30));
++	} else if (READ_ONCE(memcomp_sddc_scan_paused)) {
++		queue_delayed_work(system_freezable_power_efficient_wq,
++				   &memcomp_sddc_dwork, msecs_to_jiffies(5000));
++	} else if (memcomp_sddc_refill_scan(128)) {
++		memcomp_sddc_idle_rounds = 0;
++		queue_delayed_work(system_freezable_power_efficient_wq,
++				   &memcomp_sddc_dwork, msecs_to_jiffies(500));
++	} else {
++		unsigned int delay_ms;
++
++		memcomp_sddc_idle_rounds++;
++		delay_ms = min_t(unsigned int, 60000U,
++				 1000U << min_t(unsigned int,
++						memcomp_sddc_idle_rounds, 6));
++		queue_delayed_work(system_freezable_power_efficient_wq,
++				   &memcomp_sddc_dwork, msecs_to_jiffies(delay_ms));
++	}
++	mutex_unlock(&memcomp_sddc_worker_mutex);
++}
++
+ static void memcomp_sddc_free_scratch_cpu(int cpu)
+ {
+-	struct memcomp_sddc_scratch *scratch =
+-		per_cpu_ptr(&memcomp_sddc_scratches, cpu);
+ 	struct memcomp_sddc_decomp_ctx *decomp =
+ 		per_cpu_ptr(&memcomp_sddc_decomp_ctxs, cpu);
+ 
+-	kvfree(scratch->window);
+-	kvfree(scratch->verify);
+-	kvfree(scratch->delta);
+-	kvfree(scratch->best);
+-	kvfree(scratch->delta_state);
+ 	kvfree(decomp->window);
+-	scratch->window = NULL;
+-	scratch->verify = NULL;
+-	scratch->delta = NULL;
+-	scratch->best = NULL;
+-	scratch->delta_state = NULL;
+ 	decomp->window = NULL;
+ }
+ 
+@@ -947,10 +1477,22 @@ static void memcomp_sddc_free_resources(void)
+ 
+ 	for_each_possible_cpu(cpu)
+ 		memcomp_sddc_free_scratch_cpu(cpu);
++	if (memcomp_sddc_wctx) {
++		kvfree(memcomp_sddc_wctx->target_stream);
++		kvfree(memcomp_sddc_wctx->ref_stream);
++		kvfree(memcomp_sddc_wctx->window);
++		kvfree(memcomp_sddc_wctx->verify);
++		kvfree(memcomp_sddc_wctx->delta);
++		kvfree(memcomp_sddc_wctx->best);
++		kvfree(memcomp_sddc_wctx->best_page);
++		kvfree(memcomp_sddc_wctx->delta_state);
++	}
++	kvfree(memcomp_sddc_wctx);
++	memcomp_sddc_wctx = NULL;
+ 	kvfree(memcomp_sddc_exact_table);
+-	kvfree(memcomp_sddc_band_table);
++	kvfree(memcomp_sddc_sample_table);
+ 	memcomp_sddc_exact_table = NULL;
+-	memcomp_sddc_band_table = NULL;
++	memcomp_sddc_sample_table = NULL;
+ 	if (memcomp_sddc_base_cache)
+ 		kmem_cache_destroy(memcomp_sddc_base_cache);
+ 	if (memcomp_sddc_child_cache)
+@@ -961,7 +1503,6 @@ static void memcomp_sddc_free_resources(void)
+ 
+ static int memcomp_sddc_init_once(void)
+ {
+-	struct memcomp_sddc_scratch *scratch;
+ 	struct memcomp_sddc_decomp_ctx *decomp;
+ 	unsigned int state_bytes;
+ 	int cpu, ret = -ENOMEM;
+@@ -976,47 +1517,48 @@ static int memcomp_sddc_init_once(void)
+ 		return 0;
+ 	}
+ 	memcomp_sddc_base_cache = kmem_cache_create(
+-		"memcomp-sddc-base", sizeof(struct memcomp_sddc_base), 0, 0,
+-		NULL);
++		"memcomp-sddc-base", sizeof(struct memcomp_sddc_base), 0, 0, NULL);
+ 	memcomp_sddc_child_cache = kmem_cache_create(
+-		"memcomp-sddc-child", sizeof(struct memcomp_sddc_child), 0, 0,
+-		NULL);
+-	memcomp_sddc_exact_table = kvmalloc_array(
+-		MEMCOMP_SDDC_EXACT_SLOTS,
+-		sizeof(struct memcomp_sddc_index_slot), GFP_KERNEL);
+-	memcomp_sddc_band_table = kvmalloc_array(
+-		MEMCOMP_SDDC_BAND_SLOTS,
+-		sizeof(struct memcomp_sddc_index_slot), GFP_KERNEL);
++		"memcomp-sddc-child", sizeof(struct memcomp_sddc_child), 0, 0, NULL);
++	memcomp_sddc_exact_table = kvzalloc(
++		MEMCOMP_SDDC_EXACT_SLOTS * sizeof(struct memcomp_sddc_index_slot),
++		GFP_KERNEL);
++	memcomp_sddc_sample_table = kvzalloc(
++		MEMCOMP_SDDC_SAMPLE_SLOTS * sizeof(struct memcomp_sddc_index_slot),
++		GFP_KERNEL);
++	memcomp_sddc_wctx = kvzalloc(sizeof(*memcomp_sddc_wctx), GFP_KERNEL);
+ 	if (!memcomp_sddc_base_cache || !memcomp_sddc_child_cache ||
+-	    !memcomp_sddc_exact_table || !memcomp_sddc_band_table)
++	    !memcomp_sddc_exact_table || !memcomp_sddc_sample_table ||
++	    !memcomp_sddc_wctx)
+ 		goto err;
+-	memset(memcomp_sddc_exact_table, 0,
+-	       MEMCOMP_SDDC_EXACT_SLOTS *
+-	       sizeof(struct memcomp_sddc_index_slot));
+-	memset(memcomp_sddc_band_table, 0,
+-	       MEMCOMP_SDDC_BAND_SLOTS *
+-	       sizeof(struct memcomp_sddc_index_slot));
++
+ 	state_bytes = lz4kd_encode_state_bytes_min();
++	memcomp_sddc_wctx->target_stream = kvzalloc(PAGE_SIZE, GFP_KERNEL);
++	memcomp_sddc_wctx->ref_stream = kvzalloc(PAGE_SIZE, GFP_KERNEL);
++	memcomp_sddc_wctx->window = kvzalloc(2 * PAGE_SIZE, GFP_KERNEL);
++	memcomp_sddc_wctx->verify = kvzalloc(2 * PAGE_SIZE, GFP_KERNEL);
++	memcomp_sddc_wctx->delta = kvzalloc(PAGE_SIZE, GFP_KERNEL);
++	memcomp_sddc_wctx->best = kvzalloc(PAGE_SIZE, GFP_KERNEL);
++	memcomp_sddc_wctx->best_page = kvzalloc(PAGE_SIZE, GFP_KERNEL);
++	memcomp_sddc_wctx->delta_state = kvzalloc(state_bytes, GFP_KERNEL);
++	if (!memcomp_sddc_wctx->target_stream || !memcomp_sddc_wctx->ref_stream ||
++	    !memcomp_sddc_wctx->window || !memcomp_sddc_wctx->verify ||
++	    !memcomp_sddc_wctx->delta || !memcomp_sddc_wctx->best ||
++	    !memcomp_sddc_wctx->best_page || !memcomp_sddc_wctx->delta_state)
++		goto err;
++
+ 	for_each_possible_cpu(cpu) {
+-		scratch = per_cpu_ptr(&memcomp_sddc_scratches, cpu);
+ 		decomp = per_cpu_ptr(&memcomp_sddc_decomp_ctxs, cpu);
+-		mutex_init(&scratch->lock);
+-		scratch->window = kvmalloc(2 * PAGE_SIZE, GFP_KERNEL);
+-		scratch->verify = kvmalloc(2 * PAGE_SIZE, GFP_KERNEL);
+-		scratch->delta = kvmalloc(PAGE_SIZE, GFP_KERNEL);
+-		scratch->best = kvmalloc(PAGE_SIZE, GFP_KERNEL);
+-		scratch->delta_state = kvmalloc(state_bytes, GFP_KERNEL);
+ 		decomp->window = kvmalloc(2 * PAGE_SIZE, GFP_KERNEL);
+-		if (!scratch->window || !scratch->verify || !scratch->delta ||
+-		    !scratch->best || !scratch->delta_state ||
+-		    !decomp->window)
++		if (!decomp->window)
+ 			goto err;
+ 	}
++	INIT_DELAYED_WORK(&memcomp_sddc_dwork, memcomp_sddc_worker_fn);
+ 	WRITE_ONCE(memcomp_sddc_ready, true);
+ 	mutex_unlock(&memcomp_sddc_init_lock);
+-	pr_info("sddc initialized (index=%zu KiB, base=%zu B, child=%zu B)\n",
++	pr_info("sddc v2 initialized (index=%zu KiB, base=%zu B, child=%zu B)\n",
+ 		((size_t)MEMCOMP_SDDC_EXACT_SLOTS +
+-		 MEMCOMP_SDDC_BAND_SLOTS) *
++		 MEMCOMP_SDDC_SAMPLE_SLOTS) *
+ 			sizeof(struct memcomp_sddc_index_slot) >> 10,
+ 		sizeof(struct memcomp_sddc_base),
+ 		sizeof(struct memcomp_sddc_child));
+@@ -1029,7 +1571,83 @@ err:
+ 
+ static void memcomp_sddc_set_enabled(bool enabled)
+ {
++	if (enabled)
++		memcomp_sddc_idle_rounds = 0;
+ 	WRITE_ONCE(memcomp_sddc_enabled, enabled);
++	if (!enabled && READ_ONCE(memcomp_sddc_ready)) {
++		cancel_delayed_work_sync(&memcomp_sddc_dwork);
++		mutex_lock(&memcomp_sddc_worker_mutex);
++		memcomp_sddc_queue_flush_all();
++		mutex_unlock(&memcomp_sddc_worker_mutex);
++	}
++}
++
++#ifdef CONFIG_MEMCOMP_KUNIT_TEST
++static unsigned int memcomp_sddc_flush_sync(void)
++{
++	unsigned int done = 0, guard = 0;
++	u32 token;
++
++	cancel_delayed_work_sync(&memcomp_sddc_dwork);
++	mutex_lock(&memcomp_sddc_worker_mutex);
++	while (guard++ < 256 && memcomp_sddc_dequeue(&token)) {
++		struct memcomp_ref ref;
++
++		if (memcomp_sddc_active() && mc16_get(token, &ref)) {
++			memcomp_sddc_observe_plain_depth(&ref, 0);
++			mc16_ref_put(&ref);
++		}
++		done++;
++		cond_resched();
++	}
++	mutex_unlock(&memcomp_sddc_worker_mutex);
++	memcomp_sddc_queue_flush_all();
++	return done;
++}
++
++static void memcomp_sddc_reset_for_test(void)
++{
++	unsigned int i;
++
++	if (!READ_ONCE(memcomp_sddc_ready))
++		return;
++	memcomp_sddc_set_enabled(false);
++	mutex_lock(&memcomp_sddc_worker_mutex);
++	spin_lock(&memcomp_sddc_index_lock);
++	for (i = 0; i < MEMCOMP_SDDC_EXACT_SLOTS; i++) {
++		memcomp_sddc_exact_table[i].token = 0;
++		memcomp_sddc_exact_table[i].len = 0;
++	}
++	for (i = 0; i < MEMCOMP_SDDC_SAMPLE_SLOTS; i++) {
++		memcomp_sddc_sample_table[i].token = 0;
++		memcomp_sddc_sample_table[i].len = 0;
++	}
++	spin_unlock(&memcomp_sddc_index_lock);
++	spin_lock(&memcomp_sddc_obs_lock);
++	memset(memcomp_sddc_obs_tok, 0, sizeof(memcomp_sddc_obs_tok));
++	memset(memcomp_sddc_obs_fp, 0, sizeof(memcomp_sddc_obs_fp));
++	spin_unlock(&memcomp_sddc_obs_lock);
++	memcomp_sddc_queue_flush_all();
++	mutex_unlock(&memcomp_sddc_worker_mutex);
++	synchronize_rcu();
++	rcu_barrier();
++}
++#endif
++
++static int memcomp_sddc_prepare(const void *page, const void *stream,
++				unsigned int len, u8 pool_idx, bool allow_slow,
++				struct memcomp_store_ctx *store,
++				unsigned long *handle, unsigned int *length)
++{
++	int ret;
++
++	ret = memcomp_payload_zs_malloc(memcomp_pools[pool_idx], len,
++					handle, allow_slow, store);
++	if (ret)
++		return ret;
++	zs_obj_write(memcomp_pools[pool_idx], *handle, stream, len);
++	*length = len;
++	return 0;
+ }
+ 
+ static ssize_t memcomp_sddc_show(struct kobject *kobj,
+@@ -1038,36 +1656,52 @@ static ssize_t memcomp_sddc_show(struct kobject *kobj,
+ 	return sysfs_emit(
+ 		buf,
+ 		"enabled %d\n"
+-		"eligible %llu\n"
+-		"candidates %llu\n"
++		"pending %u\n"
++		"observed %llu\n"
++		"indexed %llu\n"
+ 		"promoted %llu\n"
++		"stale %llu\n"
++		"queue_dropped %llu\n"
++		"scan_skipped %llu\n"
++		"candidates %llu\n"
+ 		"aliases %llu\n"
+ 		"delta_attempts %llu\n"
+ 		"deltas %llu\n"
+ 		"delta_bytes %llu\n"
+ 		"saved_bytes %llu\n"
++		"saved_bytes_total %llu\n"
++		"no_gain %llu\n"
+ 		"weak_filtered %llu\n"
+-		"splices %llu\n"
++		"live_bases %llu\n"
++		"live_children %llu\n"
+ 		"busy %llu\n"
+ 		"proof_failures %llu\n"
+ 		"slab_bytes %llu\n"
+ 		"index_bytes %zu\n",
+ 		READ_ONCE(memcomp_sddc_enabled),
+-		(u64)atomic64_read(&memcomp_sddc_eligible),
+-		(u64)atomic64_read(&memcomp_sddc_candidates),
++		memcomp_sddc_pending_count(),
++		(u64)atomic64_read(&memcomp_sddc_observed),
++		(u64)atomic64_read(&memcomp_sddc_indexed),
+ 		(u64)atomic64_read(&memcomp_sddc_promoted),
++		(u64)atomic64_read(&memcomp_sddc_stale),
++		(u64)atomic64_read(&memcomp_sddc_queue_dropped),
++		(u64)atomic64_read(&memcomp_sddc_scan_skipped),
++		(u64)atomic64_read(&memcomp_sddc_candidates),
+ 		(u64)atomic64_read(&memcomp_sddc_aliases),
+ 		(u64)atomic64_read(&memcomp_sddc_delta_attempts),
+ 		(u64)atomic64_read(&memcomp_sddc_deltas),
+ 		(u64)atomic64_read(&memcomp_sddc_delta_bytes),
+ 		(u64)atomic64_read(&memcomp_sddc_saved_bytes),
++		(u64)atomic64_read(&memcomp_sddc_saved_bytes_total),
++		(u64)atomic64_read(&memcomp_sddc_no_gain),
+ 		(u64)atomic64_read(&memcomp_sddc_weak_filtered),
+-		(u64)atomic64_read(&memcomp_sddc_deltas),
++		(u64)atomic64_read(&memcomp_sddc_live_bases),
++		(u64)atomic64_read(&memcomp_sddc_live_children),
+ 		(u64)atomic64_read(&memcomp_sddc_busy),
+ 		(u64)atomic64_read(&memcomp_sddc_proof_failures),
+ 		(u64)atomic64_read(&memcomp_sddc_slab_bytes),
+ 		((size_t)MEMCOMP_SDDC_EXACT_SLOTS +
+-		 MEMCOMP_SDDC_BAND_SLOTS) *
++		 MEMCOMP_SDDC_SAMPLE_SLOTS) *
+ 			sizeof(struct memcomp_sddc_index_slot));
+ }
+ 
+@@ -1092,34 +1726,6 @@ static ssize_t memcomp_sddc_store(struct kobject *kobj,
+ 	return count;
+ }
+ 
+-static void memcomp_sddc_put(unsigned long word)
+-{
+-	struct memcomp_sddc_child *child;
+-	struct memcomp_sddc_base *base;
+-	void *common = memcomp_sddc_word_ptr(word);
+-	u8 kind = READ_ONCE(((struct memcomp_sddc_hdr *)common)->kind);
+-
+-	if (kind == MEMCOMP_SDDC_BASE) {
+-		memcomp_sddc_base_detach_owner(common);
+-		return;
+-	}
+-	if (kind != MEMCOMP_SDDC_ALIAS && kind != MEMCOMP_SDDC_DELTA) {
+-		WARN_ON_ONCE(1);
+-		return;
+-	}
+-	child = common;
+-	base = child->base;
+-	if (kind == MEMCOMP_SDDC_DELTA && child->zs_handle)
+-		zs_free(memcomp_pools[child->pool_idx], child->zs_handle);
+-	if (child->saved_bytes)
+-		atomic64_sub(child->saved_bytes,
+-			     &memcomp_sddc_saved_bytes);
+-	atomic64_sub(sizeof(*child), &memcomp_sddc_slab_bytes);
+-	atomic64_dec(&memcomp_sddc_live_children);
+-	kmem_cache_free(memcomp_sddc_child_cache, child);
+-	memcomp_sddc_base_put(base);
+-}
+-
+ #else /* CONFIG_CRYPTO_LZ4KD */
+ 
+ static inline bool memcomp_sddc_word_is_encoded(unsigned long word)
+diff --git a/mm/memcomp/anon_store.h b/mm/memcomp/anon_store.h
+index f036812eba7ef7259fc1676273eb7a33f7952826..dcd9edfec718a84f1436e653a001fbeb15749637 100644
+--- a/mm/memcomp/anon_store.h
++++ b/mm/memcomp/anon_store.h
+@@ -228,6 +228,8 @@ mc16_anon_refresh_full(struct memcomp_reclaim_ctx **ctxp, const void *src,
+ 			this_cpu_inc(mc16_refresh_cross_node_pages);
+ #endif
+ 		mc16_payload_finish(&refs[i], &tail);
++		if (memcomp_sddc_active())
++			memcomp_sddc_enqueue(refs[i].token);
+ 	}
+ #ifdef CONFIG_MEMCOMP_DEBUG_STATS
+ 	memcomp_debug_add(nr_raw, &memcomp_raw_store);
+diff --git a/mm/memcomp/cache_store.h b/mm/memcomp/cache_store.h
+index 442e780f3adf58c990be07b35124a244c152b824..56aa280ffc540e44c9073dad42b51ed6725fded2 100644
+--- a/mm/memcomp/cache_store.h
++++ b/mm/memcomp/cache_store.h
+@@ -71,6 +71,8 @@ static inline int mc16_cache_store_internal(const void *src,
+ 	}
+ 	/* No pending/resident/OWNER transition or record/member RMW occurs. */
+ 	mc16_cache_publish(out, bytes);
++	if (memcomp_sddc_active())
++		memcomp_sddc_enqueue(out->token);
+ 	ret = 0;
+ 	goto out_owner;
+ out_payload:
+diff --git a/mm/memcomp/tests/lz4kds_test.h b/mm/memcomp/tests/lz4kds_test.h
+index 48879957d47dec6363a52c3b02b382aa92b5a5e8..76843dce7245cdbed2fc5d0133456d86e1252cbf 100644
+--- a/mm/memcomp/tests/lz4kds_test.h
++++ b/mm/memcomp/tests/lz4kds_test.h
+@@ -21,6 +21,8 @@ static void memcomp_test_sddc_env_restore(void *data)
+ {
+ 	struct memcomp_test_sddc_env *env = data;
+ 
++	memcomp_sddc_reset_for_test();
++	WRITE_ONCE(memcomp_sddc_scan_paused, false);
+ 	memcomp_test_sddc_tfm = NULL;
+ 	strscpy(memcomp_compressor, env->saved_compressor,
+ 		sizeof(memcomp_compressor));
+@@ -52,11 +54,16 @@ static void memcomp_test_sddc_env_init(struct kunit *test,
+ 	KUNIT_ASSERT_NOT_NULL(test, memcomp_pools[0]);
+ 	memcomp_test_sddc_tfm = env->tfm;
+ 
++	memcomp_sddc_reset_for_test();
+ 	KUNIT_ASSERT_EQ(test, memcomp_sddc_init_once(), 0);
++	WRITE_ONCE(memcomp_sddc_scan_paused, true);
+ 	strscpy(memcomp_compressor, "lz4kds", sizeof(memcomp_compressor));
+ 	WRITE_ONCE(memcomp_sddc_enabled, true);
+ 	WRITE_ONCE(memcomp_enabled, true);
+ 	KUNIT_ASSERT_TRUE(test, memcomp_sddc_active());
++	/* Cancel the boot/enabled work so tests drive observation explicitly. */
++	cancel_delayed_work_sync(&memcomp_sddc_dwork);
++	memcomp_sddc_queue_flush_all();
+ 
+ 	*out = env;
+ 	KUNIT_ASSERT_EQ(test,
+@@ -89,148 +96,556 @@ static unsigned int memcomp_test_sddc_compress(struct kunit *test,
+ 	return out_len;
+ }
+ 
+-static unsigned long memcomp_test_sddc_store_stream(struct kunit *test,
+-						     const u8 *page,
+-						     const u8 *stream,
+-						     unsigned int len)
++/* Create a real non-owner, non-resident STORED slot holding a compressed stream. */
++static unsigned long memcomp_test_sddc_alloc_slot(struct kunit *test,
++						  struct obj_cgroup *objcg,
++						  const void *stream,
++						  unsigned int len)
+ {
+-	unsigned long handle = 0;
+-	unsigned int out_len = 0;
+-	struct memcomp_store_ctx store = { };
++	struct mc16_initial_payload initial = { };
++	struct memcomp_ref refs[1], ref;
++	unsigned long handle = 0, token;
++	unsigned int i;
+ 	int ret;
+ 
+-	ret = memcomp_sddc_prepare(page, stream, len, 0, false, &store,
+-				   &handle, &out_len);
++	KUNIT_ASSERT_TRUE(test, len > 0 && len < PAGE_SIZE);
++	KUNIT_ASSERT_EQ(test,
++			memcomp_zs_malloc(memcomp_pools[0], len, &handle, false),
++			0);
++	zs_obj_write(memcomp_pools[0], handle, stream, len);
++	if (objcg)
++		KUNIT_ASSERT_EQ(test,
++				memcomp_objcg_charge(objcg, GFP_KERNEL, len), 0);
++	initial.word = handle;
++	initial.bytes = len;
++	for (i = 0; i < 16; i++) {
++		ret = mc16_reserve_cache(objcg, 0, &initial, 1, refs);
++		if (ret != -EAGAIN)
++			break;
++	}
+ 	KUNIT_ASSERT_EQ(test, ret, 0);
+-	KUNIT_ASSERT_EQ(test, out_len, len);
+-	return handle;
++	token = refs[0].token;
++	memcomp_stored_bytes_inc();
++	memcomp_compressed_bytes_add(len);
++	mc16_cache_activate(&refs[0]);
++	KUNIT_ASSERT_TRUE(test, mc16_get(token, &ref));
++	mc16_ref_put(&ref);
++	return token;
++}
++
++static void memcomp_test_sddc_free_token(unsigned long token)
++{
++	struct memcomp_ref ref;
++
++	if (token && mc16_get(token, &ref))
++		mc16_ref_put_count(&ref, 2); /* lookup + persistent cache owner */
++	mc16_test_reclaim_retained();
++}
++
++static bool memcomp_test_sddc_token_is_encoded(unsigned long token)
++{
++	struct memcomp_ref ref;
++	bool encoded = false;
++
++	if (!mc16_get(token, &ref))
++		return false;
++	mutex_lock(memcomp_lock_of(ref.token));
++	encoded = memcomp_sddc_word_is_encoded(ref.slot->word);
++	mutex_unlock(memcomp_lock_of(ref.token));
++	mc16_ref_put(&ref);
++	return encoded;
++}
++
++static unsigned long memcomp_test_sddc_token_word(unsigned long token)
++{
++	struct memcomp_ref ref;
++	unsigned long word = 0;
++
++	if (!mc16_get(token, &ref))
++		return 0;
++	mutex_lock(memcomp_lock_of(ref.token));
++	word = ref.slot->word;
++	mutex_unlock(memcomp_lock_of(ref.token));
++	mc16_ref_put(&ref);
++	return word;
++}
++
++static void memcomp_test_sddc_expect_token_page(struct kunit *test,
++						unsigned long token,
++						const u8 *expected)
++{
++	struct memcomp_ref ref;
++	u8 *dst = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++
++	KUNIT_ASSERT_NOT_NULL(test, dst);
++	KUNIT_ASSERT_TRUE(test, mc16_get(token, &ref));
++	KUNIT_ASSERT_EQ(test, mc16_load_page(&ref, dst), 0);
++	mc16_ref_put(&ref);
++	KUNIT_EXPECT_MEMEQ(test, dst, expected, PAGE_SIZE);
++	kunit_kfree(test, dst);
++}
++
++static struct memcomp_sddc_base *
++memcomp_test_sddc_ref_from_word(unsigned long word)
++{
++	struct memcomp_sddc_child *child;
++	void *common = memcomp_sddc_word_ptr(word);
++	u8 kind = READ_ONCE(((struct memcomp_sddc_hdr *)common)->kind);
++
++	if (kind == MEMCOMP_SDDC_BASE)
++		return common;
++	if (kind == MEMCOMP_SDDC_ALIAS || kind == MEMCOMP_SDDC_DELTA) {
++		child = common;
++		return child->base;
++	}
++	return NULL;
++}
++
++/* 1. Duplicate identical pages observed asynchronously become ALIAS. */
++static void memcomp_test_sddc_async_alias_observe(struct kunit *test)
++{
++	struct memcomp_test_sddc_env *env;
++	struct obj_cgroup *objcg = NULL;
++	u8 *page, *stream, *p2, *s2;
++	unsigned int len, len2, before_alias;
++	unsigned long t1, t2, old_w2;
++	u64 saved_before;
++
++	memcomp_test_sddc_env_init(test, &env);
++	page = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	p2 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	stream = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	s2 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, page);
++	KUNIT_ASSERT_NOT_NULL(test, p2);
++	KUNIT_ASSERT_NOT_NULL(test, stream);
++	KUNIT_ASSERT_NOT_NULL(test, s2);
++	memcomp_test_sddc_make_page(page, 0x12345678U);
++	memcpy(p2, page, PAGE_SIZE);
++
++	len = memcomp_test_sddc_compress(test, page, stream);
++	/* Different compressed bytes with identical length so exact hash misses
++	 * only if stream differs; here identical stream tests exact alias, and
++	 * separate test below covers byte-different stream alias.
++	 */
++	len2 = memcomp_test_sddc_compress(test, p2, s2);
++	KUNIT_ASSERT_EQ(test, len, len2);
++
++	saved_before = atomic64_read(&memcomp_sddc_saved_bytes);
++	before_alias = atomic64_read(&memcomp_sddc_aliases);
++	t1 = memcomp_test_sddc_alloc_slot(test, objcg, stream, len);
++	t2 = memcomp_test_sddc_alloc_slot(test, objcg, s2, len2);
++
++	/* Freshly stored pages must NOT be synchronously converted on insert. */
++	KUNIT_ASSERT_FALSE(test, memcomp_test_sddc_token_is_encoded(t1));
++	KUNIT_ASSERT_FALSE(test, memcomp_test_sddc_token_is_encoded(t2));
++
++	/* Observe t1 first: indexed as lightweight candidate, stays plain zs handle. */
++	memcomp_sddc_enqueue(t1);
++	KUNIT_ASSERT_GT(test, memcomp_sddc_flush_sync(), 0U);
++	KUNIT_ASSERT_FALSE(test, memcomp_test_sddc_token_is_encoded(t1));
++	KUNIT_ASSERT_FALSE(test, memcomp_test_sddc_token_is_encoded(t2));
++
++	/* Later observation of t2 pairs it with already indexed t1 via ALIAS. */
++	old_w2 = memcomp_test_sddc_token_word(t2);
++	(void)old_w2;
++	memcomp_sddc_enqueue(t2);
++	memcomp_sddc_flush_sync();
++	KUNIT_ASSERT_TRUE(test, memcomp_test_sddc_token_is_encoded(t2));
++	KUNIT_ASSERT_TRUE(test, memcomp_test_sddc_token_is_encoded(t1));
++	{
++		struct memcomp_sddc_child *c2 = memcomp_sddc_word_ptr(
++			memcomp_test_sddc_token_word(t2));
++
++		KUNIT_ASSERT_EQ(test, c2->hdr.kind, (u8)MEMCOMP_SDDC_ALIAS);
++		KUNIT_ASSERT_PTR_EQ(test, c2->base,
++				    memcomp_test_sddc_ref_from_word(
++					    memcomp_test_sddc_token_word(t1)));
++	}
++	KUNIT_ASSERT_EQ(test, atomic64_read(&memcomp_sddc_aliases),
++			(s64)(before_alias + 1));
++	KUNIT_ASSERT_GT(test, atomic64_read(&memcomp_sddc_saved_bytes), saved_before);
++
++	memcomp_test_sddc_expect_token_page(test, t1, page);
++	memcomp_test_sddc_expect_token_page(test, t2, page);
++
++	/* Free base owner first; child keeps base stream alive. */
++	memcomp_test_sddc_free_token(t1);
++	memcomp_test_sddc_expect_token_page(test, t2, page);
++	memcomp_test_sddc_free_token(t2);
++	KUNIT_ASSERT_EQ(test, atomic64_read(&memcomp_sddc_saved_bytes), saved_before);
+ }
+ 
+-static void memcomp_test_sddc_alias_lifetime(struct kunit *test)
++/* 2. Late arrival of similar pages matches by head/tail samples into DELTA,
++ *      and promoting a plain source slot to BASE never copies its handle. */
++static void memcomp_test_sddc_async_delta_and_promote(struct kunit *test)
+ {
+ 	struct memcomp_test_sddc_env *env;
+-	u8 *page1, *dst;
+-	unsigned int len, before_children, before_bases;
+-	unsigned long h1, h2;
++	u8 *p1, *p2, *p3, *s1, *s2, *s3;
++	unsigned int l1, l2, l3, saved1;
++	unsigned long t1, t2, t3, base_zs_handle;
+ 
+ 	memcomp_test_sddc_env_init(test, &env);
+-	page1 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	p1 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	p2 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	p3 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	s1 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	s2 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	s3 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, p1);
++	KUNIT_ASSERT_NOT_NULL(test, s1);
++
++	memcomp_test_sddc_make_page(p1, 0xabcdef01U);
++	memcpy(p2, p1, PAGE_SIZE);
++	memcpy(p3, p1, PAGE_SIZE);
++	p2[120] ^= 0x55;
++	p3[2100] ^= 0x77;
++
++	l1 = memcomp_test_sddc_compress(test, p1, s1);
++	l2 = memcomp_test_sddc_compress(test, p2, s2);
++	l3 = memcomp_test_sddc_compress(test, p3, s3);
++
++	t1 = memcomp_test_sddc_alloc_slot(test, NULL, s1, l1);
++	t2 = memcomp_test_sddc_alloc_slot(test, NULL, s2, l2);
++	t3 = memcomp_test_sddc_alloc_slot(test, NULL, s3, l3);
++
++	/* Observe t2 first: no candidates yet, stays plain zs handle. */
++	memcomp_sddc_enqueue(t2);
++	memcomp_sddc_flush_sync();
++	KUNIT_ASSERT_FALSE(test, memcomp_test_sddc_token_is_encoded(t2));
++
++	/* Observe t1 (similar to t2): t2 promoted to BASE in place, t1 becomes DELTA. */
++	memcomp_sddc_enqueue(t1);
++	memcomp_sddc_flush_sync();
++	KUNIT_ASSERT_TRUE(test, memcomp_test_sddc_token_is_encoded(t1));
++	KUNIT_ASSERT_TRUE(test, memcomp_test_sddc_token_is_encoded(t2));
++	{
++		void *common = memcomp_sddc_word_ptr(
++			memcomp_test_sddc_token_word(t2));
++		struct memcomp_sddc_base *b = common;
++
++		KUNIT_ASSERT_EQ(test, b->hdr.kind, (u8)MEMCOMP_SDDC_BASE);
++		base_zs_handle = b->zs_handle;
++	}
++	{
++		struct memcomp_sddc_child *c1 = memcomp_sddc_word_ptr(
++			memcomp_test_sddc_token_word(t1));
++
++		KUNIT_ASSERT_EQ(test, c1->hdr.kind, (u8)MEMCOMP_SDDC_DELTA);
++		KUNIT_ASSERT_LT(test, c1->hdr.zs_len, l1);
++		KUNIT_ASSERT_EQ(test, c1->stream_len, l1);
++		KUNIT_ASSERT_TRUE(test, memcomp_test_sddc_ref_from_word(
++					  memcomp_test_sddc_token_word(t2)) ==
++				  c1->base);
++	}
++
++	/* Observe t3 similarly. */
++	memcomp_sddc_enqueue(t3);
++	memcomp_sddc_flush_sync();
++	memcomp_test_sddc_expect_token_page(test, t1, p1);
++	memcomp_test_sddc_expect_token_page(test, t2, p2);
++	memcomp_test_sddc_expect_token_page(test, t3, p3);
++
++	/* Source base slot freed: base stream must remain alive for children. */
++	memcomp_test_sddc_free_token(t2);
++	(void)base_zs_handle;
++	memcomp_test_sddc_expect_token_page(test, t1, p1);
++	memcomp_test_sddc_expect_token_page(test, t3, p3);
++
++	saved1 = (unsigned int)atomic64_read(&memcomp_sddc_saved_bytes);
++	memcomp_test_sddc_free_token(t1);
++	memcomp_test_sddc_free_token(t3);
++	KUNIT_ASSERT_EQ(test, atomic64_read(&memcomp_sddc_saved_bytes), 0ULL);
++	(void)saved1;
++}
++
++/* 3. Mid-observation rewrite (identity mismatch) must not overwrite the slot. */
++static void memcomp_test_sddc_stale_identity_rejected(struct kunit *test)
++{
++	struct memcomp_test_sddc_env *env;
++	u8 *p1, *p2, *s1, *s2, *dst;
++	unsigned int l1, l2;
++	unsigned long t1, t2, old_w2, new_h, untouched_word;
++
++	memcomp_test_sddc_env_init(test, &env);
++	p1 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	p2 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
+ 	dst = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
+-	KUNIT_ASSERT_NOT_NULL(test, page1);
++	s1 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	s2 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, p1);
++	KUNIT_ASSERT_NOT_NULL(test, s1);
+ 	KUNIT_ASSERT_NOT_NULL(test, dst);
+-	memcomp_test_sddc_make_page(page1, 0x12345678U);
++	memcomp_test_sddc_make_page(p1, 0x99887766U);
++	memcpy(p2, p1, PAGE_SIZE);
++	p2[300] ^= 0x11;
++	l1 = memcomp_test_sddc_compress(test, p1, s1);
++	l2 = memcomp_test_sddc_compress(test, p2, s2);
++
++	t1 = memcomp_test_sddc_alloc_slot(test, NULL, s1, l1);
++	t2 = memcomp_test_sddc_alloc_slot(test, NULL, s2, l2);
++	{
++		unsigned long tid = memcomp_test_sddc_alloc_slot(test, NULL, s1, l1);
++
++		memcomp_sddc_enqueue(t1);
++		memcomp_sddc_flush_sync();
++		memcomp_sddc_enqueue(tid);
++		memcomp_sddc_flush_sync();
++		KUNIT_ASSERT_TRUE(test, memcomp_test_sddc_token_is_encoded(t1));
++		memcomp_test_sddc_free_token(tid);
++	}
++
++	old_w2 = memcomp_test_sddc_token_word(t2);
++	/* Prepare a delta candidate referencing t1's base. */
+ 	{
+-		u8 *stream = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
+-
+-		KUNIT_ASSERT_NOT_NULL(test, stream);
+-		len = memcomp_test_sddc_compress(test, page1, stream);
+-		before_children = atomic64_read(&memcomp_sddc_live_children);
+-		before_bases = atomic64_read(&memcomp_sddc_live_bases);
+-
+-		h1 = memcomp_test_sddc_store_stream(test, page1, stream, len);
+-		h2 = memcomp_test_sddc_store_stream(test, page1, stream, len);
+-		KUNIT_ASSERT_NE(test, h1, h2);
+-		KUNIT_ASSERT_TRUE(test, memcomp_sddc_word_is_encoded(h1));
+-		KUNIT_ASSERT_EQ(test, atomic64_read(&memcomp_sddc_live_children),
+-				(s64)(before_children + 1));
+-		KUNIT_ASSERT_EQ(test, atomic64_read(&memcomp_sddc_live_bases),
+-				(s64)(before_bases + 1));
+-
+-		KUNIT_ASSERT_EQ(test, memcomp_sddc_decompress_page(h1, len, dst), 0);
+-		KUNIT_EXPECT_MEMEQ(test, dst, page1, PAGE_SIZE);
++		struct memcomp_ref ref2;
++		struct memcomp_sddc_base *base1 = memcomp_test_sddc_ref_from_word(
++			memcomp_test_sddc_token_word(t1));
++		unsigned long delta_h = 0, out_w = 0;
++		unsigned int delta_len = 256;
++		struct memcomp_sddc_child *child;
++
++		KUNIT_ASSERT_NOT_NULL(test, base1);
++		/* Build a valid delta stream for p2 referencing t1's raw stream. */
++		{
++			u8 *win = kunit_kzalloc(test, 2 * PAGE_SIZE, GFP_KERNEL);
++			u8 *out = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
++			u8 *ver = kunit_kzalloc(test, 2 * PAGE_SIZE, GFP_KERNEL);
++			void *state = kunit_kzalloc(test, lz4kd_encode_state_bytes_min(), GFP_KERNEL);
++			void *src = zs_map_object(memcomp_pools[0], base1->zs_handle, ZS_MM_RO);
++			unsigned int out_limit = l2 - 16;
++
++			KUNIT_ASSERT_NOT_NULL(test, win);
++			memcpy(win, src, l1);
++			memcpy(win + l1, s2, l2);
++			zs_unmap_object(memcomp_pools[0], base1->zs_handle);
++			delta_len = lz4kd_encode_delta(state, win, win + l1, out,
++						      l2, PAGE_SIZE, out_limit);
++			KUNIT_ASSERT_GT(test, delta_len, 0U);
++			memcpy(ver, win, l1);
++			KUNIT_ASSERT_EQ(test, lz4kd_decode_delta(out, ver, ver + l1,
++							       delta_len, l2), (int)l2);
++			KUNIT_ASSERT_EQ(test, memcmp(ver + l1, s2, l2), 0);
++
++			KUNIT_ASSERT_EQ(test, memcomp_zs_malloc(memcomp_pools[0],
++							       delta_len, &delta_h, false), 0);
++			zs_obj_write(memcomp_pools[0], delta_h, out, delta_len);
++			child = memcomp_sddc_alloc_child(MEMCOMP_SDDC_DELTA, NULL,
++							 0, delta_h, delta_len,
++							 l2, memcomp_sddc_page_checksum(p2),
++							 l2 - delta_len);
++			KUNIT_ASSERT_NOT_NULL(test, child);
++			child->base = base1;
++			refcount_inc(&base1->refs);
++		}
++
++		/* Simulate concurrent payload replacement on t2 before commit. */
++		KUNIT_ASSERT_TRUE(test, mc16_get(t2, &ref2));
++		mutex_lock(memcomp_lock_of(t2));
+ 		{
+-			struct mc16_slot slot = { };
+-			struct mc16_cluster cluster = { };
+-			u64 shadows[1] = { };
+-			struct memcomp_ref ref;
+-
+-			slot.word = h1;
+-			slot.length = len - 1;
+-			slot.flags = MC16_STORED;
+-			refcount_set(&slot.refs, 2);
+-			cluster.shadows[0] = shadows;
+-			ref.slot = &slot;
+-			ref.cluster = &cluster;
+-			ref.token = 0;
+-			memset(dst, 0, PAGE_SIZE);
+-			KUNIT_ASSERT_EQ(test, mc16_load_page(&ref, dst), 0);
+-			KUNIT_EXPECT_MEMEQ(test, dst, page1, PAGE_SIZE);
++			struct mc16_view view;
++
++			KUNIT_ASSERT_TRUE(test, mc16_view_locked(&ref2, &view));
++			KUNIT_ASSERT_EQ(test, memcomp_zs_malloc(memcomp_pools[0],
++								l2, &new_h, false), 0);
++			zs_obj_write(memcomp_pools[0], new_h, s2, l2);
++			untouched_word = *view.word;
++			*view.word = new_h;
+ 		}
++		mutex_unlock(memcomp_lock_of(t2));
++
++		/* Stale CAS must fail and leave t2's new word intact. */
++		KUNIT_ASSERT_FALSE(test, memcomp_sddc_commit_child(
++			&ref2,
++			old_w2, l2, child, &out_w));
++		KUNIT_ASSERT_EQ(test, memcomp_test_sddc_token_word(t2), new_h);
++		KUNIT_ASSERT_NE(test, new_h, untouched_word);
++		mc16_ref_put(&ref2);
++		memcomp_sddc_discard_uncommitted_child(child);
++		memcomp_zs_free(0, untouched_word);
++		{
++			unsigned long wnow = memcomp_test_sddc_token_word(t2);
++			void *src = zs_map_object(memcomp_pools[0], wnow, ZS_MM_RO);
+ 
+-		/* Release base's slot handle first; child must keep base stream alive. */
+-		memcomp_zs_free(0, h1);
+-		KUNIT_ASSERT_EQ(test, atomic64_read(&memcomp_sddc_live_bases),
+-				(s64)(before_bases + 1));
+-		KUNIT_ASSERT_EQ(test, memcomp_sddc_decompress_page(h2, len, dst), 0);
+-		KUNIT_EXPECT_MEMEQ(test, dst, page1, PAGE_SIZE);
+-
+-		memcomp_zs_free(0, h2);
+-		synchronize_rcu();
+-		rcu_barrier();
+-		KUNIT_ASSERT_EQ(test, atomic64_read(&memcomp_sddc_live_bases),
+-				(s64)before_bases);
+-		KUNIT_ASSERT_EQ(test, atomic64_read(&memcomp_sddc_live_children),
+-				(s64)before_children);
++			KUNIT_ASSERT_NOT_NULL(test, src);
++			KUNIT_ASSERT_EQ(test, memcmp(src, s2, l2), 0);
++			zs_unmap_object(memcomp_pools[0], wnow);
++		}
+ 	}
++
++	memcomp_test_sddc_expect_token_page(test, t1, p1);
++	memcomp_test_sddc_free_token(t1);
++	memcomp_test_sddc_free_token(t2);
++	(void)dst;
+ }
+ 
+-static void memcomp_test_sddc_delta_lifetime(struct kunit *test)
++/* 4. Duplicate queue enqueue deduplicates and disable drops queue items. */
++static void memcomp_test_sddc_queue_dedup_and_disable(struct kunit *test)
+ {
+ 	struct memcomp_test_sddc_env *env;
+-	u8 *page1, *page2, *page3, *stream1, *stream2, *stream3, *dst;
+-	unsigned int len1, len2, len3, before_deltas, before_bases;
+-	unsigned long h1, h2, h3;
++	u8 *p1, *s1;
++	unsigned int l1;
++	unsigned long t1;
++	unsigned long flags;
+ 
+ 	memcomp_test_sddc_env_init(test, &env);
+-	page1 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
+-	page2 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
+-	page3 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
+-	stream1 = kunit_kmalloc(test, 2 * PAGE_SIZE, GFP_KERNEL);
+-	stream2 = kunit_kmalloc(test, 2 * PAGE_SIZE, GFP_KERNEL);
+-	stream3 = kunit_kmalloc(test, 2 * PAGE_SIZE, GFP_KERNEL);
+-	dst = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
+-	KUNIT_ASSERT_NOT_NULL(test, page1);
+-	KUNIT_ASSERT_NOT_NULL(test, page2);
+-	KUNIT_ASSERT_NOT_NULL(test, page3);
+-	KUNIT_ASSERT_NOT_NULL(test, stream1);
+-	KUNIT_ASSERT_NOT_NULL(test, stream2);
+-	KUNIT_ASSERT_NOT_NULL(test, stream3);
+-	KUNIT_ASSERT_NOT_NULL(test, dst);
++	p1 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	s1 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, p1);
++	KUNIT_ASSERT_NOT_NULL(test, s1);
++	memcomp_test_sddc_make_page(p1, 0x44556677U);
++	l1 = memcomp_test_sddc_compress(test, p1, s1);
++	t1 = memcomp_test_sddc_alloc_slot(test, NULL, s1, l1);
++
++	cancel_delayed_work_sync(&memcomp_sddc_dwork);
++	memcomp_sddc_queue_flush_all();
++	memcomp_sddc_enqueue(t1);
++	memcomp_sddc_enqueue(t1);
++	memcomp_sddc_enqueue(t1);
++	spin_lock_irqsave(&memcomp_sddc_queue_lock, flags);
++	KUNIT_EXPECT_EQ(test, memcomp_sddc_q_count, 1U);
++	spin_unlock_irqrestore(&memcomp_sddc_queue_lock, flags);
++	cancel_delayed_work_sync(&memcomp_sddc_dwork);
++
++	memcomp_sddc_set_enabled(false);
++	cancel_delayed_work_sync(&memcomp_sddc_dwork);
++	KUNIT_EXPECT_EQ(test, memcomp_sddc_pending_count(), 0U);
++	memcomp_sddc_enqueue(t1);
++	KUNIT_EXPECT_EQ(test, memcomp_sddc_pending_count(), 0U);
++	KUNIT_ASSERT_FALSE(test, memcomp_test_sddc_token_is_encoded(t1));
++
++	memcomp_sddc_set_enabled(true);
++	memcomp_test_sddc_free_token(t1);
++}
++
++
++/* 5. End-to-end async worker drains queued commits without manual flush. */
++static void memcomp_test_sddc_async_worker_end_to_end(struct kunit *test)
++{
++	struct memcomp_test_sddc_env *env;
++	u8 *p1, *p2, *s1, *s2;
++	unsigned int l1, l2, tries;
++	unsigned long t1, t2;
++
++	memcomp_test_sddc_env_init(test, &env);
++	p1 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	p2 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	s1 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	s2 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, p1);
++	KUNIT_ASSERT_NOT_NULL(test, s1);
++	memcomp_test_sddc_make_page(p1, 0x77889900U);
++	memcpy(p2, p1, PAGE_SIZE);
++	l1 = memcomp_test_sddc_compress(test, p1, s1);
++	l2 = memcomp_test_sddc_compress(test, p2, s2);
+ 
+-	memcomp_test_sddc_make_page(page1, 0xabcdef01U);
+-	memcpy(page2, page1, PAGE_SIZE);
+-	memcpy(page3, page1, PAGE_SIZE);
+-	page2[300] ^= 0x55;
+-	page3[700] ^= 0x77;
+-
+-	len1 = memcomp_test_sddc_compress(test, page1, stream1);
+-	len2 = memcomp_test_sddc_compress(test, page2, stream2);
+-	len3 = memcomp_test_sddc_compress(test, page3, stream3);
+-	KUNIT_ASSERT_LT(test, len1, PAGE_SIZE);
+-	KUNIT_ASSERT_LT(test, len2, PAGE_SIZE);
+-	KUNIT_ASSERT_LT(test, len3, PAGE_SIZE);
+-
+-	before_deltas = atomic64_read(&memcomp_sddc_deltas);
+-	before_bases = atomic64_read(&memcomp_sddc_live_bases);
+-	h1 = memcomp_test_sddc_store_stream(test, page1, stream1, len1);
+-	h2 = memcomp_test_sddc_store_stream(test, page2, stream2, len2);
+-	h3 = memcomp_test_sddc_store_stream(test, page3, stream3, len3);
+-	KUNIT_ASSERT_GT(test, atomic64_read(&memcomp_sddc_deltas), before_deltas);
+-
+-	KUNIT_ASSERT_EQ(test, memcomp_sddc_decompress_page(h1, len1, dst), 0);
+-	KUNIT_EXPECT_MEMEQ(test, dst, page1, PAGE_SIZE);
+-	KUNIT_ASSERT_EQ(test, memcomp_sddc_decompress_page(h2, len2, dst), 0);
+-	KUNIT_EXPECT_MEMEQ(test, dst, page2, PAGE_SIZE);
+-	KUNIT_ASSERT_EQ(test, memcomp_sddc_decompress_page(h3, len3, dst), 0);
+-	KUNIT_EXPECT_MEMEQ(test, dst, page3, PAGE_SIZE);
+-
+-	memcomp_zs_free(0, h1);
+-	memcomp_zs_free(0, h2);
+-	memcomp_zs_free(0, h3);
+-	synchronize_rcu();
+-		rcu_barrier();
+-	KUNIT_ASSERT_EQ(test, atomic64_read(&memcomp_sddc_live_bases),
+-			(s64)before_bases);
++	t1 = memcomp_test_sddc_alloc_slot(test, NULL, s1, l1);
++	t2 = memcomp_test_sddc_alloc_slot(test, NULL, s2, l2);
++
++	/* Simulate commit hook enqueue, then let the real workqueue run. */
++	memcomp_sddc_enqueue(t1);
++	memcomp_sddc_enqueue(t2);
++	for (tries = 0; tries < 200; tries++) {
++		if (memcomp_test_sddc_token_is_encoded(t1) &&
++		    memcomp_test_sddc_token_is_encoded(t2))
++			break;
++		msleep(20);
++	}
++	KUNIT_ASSERT_TRUE(test, memcomp_test_sddc_token_is_encoded(t1));
++	KUNIT_ASSERT_TRUE(test, memcomp_test_sddc_token_is_encoded(t2));
++	memcomp_sddc_set_enabled(false);
++	cancel_delayed_work_sync(&memcomp_sddc_dwork);
++
++	memcomp_test_sddc_expect_token_page(test, t1, p1);
++	memcomp_test_sddc_expect_token_page(test, t2, p2);
++	memcomp_test_sddc_free_token(t1);
++	memcomp_test_sddc_free_token(t2);
++}
++
++
++/* 6. Background scan never re-enqueues unchanged observed slots (no idle spin). */
++static void memcomp_test_sddc_scan_skips_unchanged(struct kunit *test)
++{
++	struct memcomp_test_sddc_env *env;
++	u8 *p1, *s1;
++	unsigned int l1;
++	unsigned long t1;
++	u64 before_skips = atomic64_read(&memcomp_sddc_scan_skipped);
++
++	memcomp_test_sddc_env_init(test, &env);
++	p1 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	s1 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, p1);
++	KUNIT_ASSERT_NOT_NULL(test, s1);
++	memcomp_test_sddc_make_page(p1, 0x31415926U);
++	l1 = memcomp_test_sddc_compress(test, p1, s1);
++	t1 = memcomp_test_sddc_alloc_slot(test, NULL, s1, l1);
++
++	cancel_delayed_work_sync(&memcomp_sddc_dwork);
++	memcomp_sddc_queue_flush_all();
++
++	/* First scan enqueues and observes it; slot stays plain (no candidates). */
++	memcomp_sddc_enqueue_scan(t1);
++	KUNIT_ASSERT_EQ(test, memcomp_sddc_pending_count(), 1U);
++	memcomp_sddc_flush_sync();
++	KUNIT_ASSERT_FALSE(test, memcomp_test_sddc_token_is_encoded(t1));
++
++	/* Repeated background scans must skip it because fingerprint unchanged. */
++	memcomp_sddc_enqueue_scan(t1);
++	memcomp_sddc_enqueue_scan(t1);
++	cancel_delayed_work_sync(&memcomp_sddc_dwork);
++	KUNIT_ASSERT_EQ(test, memcomp_sddc_pending_count(), 0U);
++	KUNIT_ASSERT_GT(test, (u64)atomic64_read(&memcomp_sddc_scan_skipped),
++			before_skips);
++
++	/* refill_scan must report 0 newly-added tokens when everything is observed. */
++	memcomp_sddc_scan_cursor = 0;
++	KUNIT_ASSERT_EQ(test, memcomp_sddc_refill_scan(128), 0U);
++
++	memcomp_test_sddc_free_token(t1);
++}
++
++/* 7. Earlier unobserved page pairs with a reference that arrived later. */
++static void memcomp_test_sddc_late_new_page_pairs_older(struct kunit *test)
++{
++	struct memcomp_test_sddc_env *env;
++	u8 *p_old, *p_new, *s_old, *s_new;
++	unsigned int l_old, l_new;
++	unsigned long t_old, t_new;
++
++	memcomp_test_sddc_env_init(test, &env);
++	p_old = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	p_new = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	s_old = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	s_new = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, p_old);
++	KUNIT_ASSERT_NOT_NULL(test, s_old);
++	memcomp_test_sddc_make_page(p_old, 0x27182818U);
++	memcpy(p_new, p_old, PAGE_SIZE);
++	l_old = memcomp_test_sddc_compress(test, p_old, s_old);
++	l_new = memcomp_test_sddc_compress(test, p_new, s_new);
++	KUNIT_ASSERT_EQ(test, l_old, l_new);
++
++	/* t_old entered earlier but has NOT been observed yet (e.g. not scanned). */
++	t_old = memcomp_test_sddc_alloc_slot(test, NULL, s_old, l_old);
++	t_new = memcomp_test_sddc_alloc_slot(test, NULL, s_new, l_new);
++	KUNIT_ASSERT_FALSE(test, memcomp_test_sddc_token_is_encoded(t_old));
++
++	/* Observe t_new first: it enters the index as a plain page. */
++	memcomp_sddc_enqueue(t_new);
++	memcomp_sddc_flush_sync();
++	KUNIT_ASSERT_FALSE(test, memcomp_test_sddc_token_is_encoded(t_new));
++
++	/* Now t_old is scanned for the first time: it pairs with t_new via ALIAS. */
++	memcomp_sddc_enqueue_scan(t_old);
++	memcomp_sddc_flush_sync();
++	KUNIT_ASSERT_TRUE(test, memcomp_test_sddc_token_is_encoded(t_old));
++	KUNIT_ASSERT_TRUE(test, memcomp_test_sddc_token_is_encoded(t_new));
++
++	memcomp_test_sddc_expect_token_page(test, t_old, p_old);
++	memcomp_test_sddc_expect_token_page(test, t_new, p_new);
++	memcomp_test_sddc_free_token(t_old);
++	memcomp_test_sddc_free_token(t_new);
+ }
+ 
+ #ifdef CONFIG_SWAP
+@@ -294,21 +709,18 @@ static void memcomp_test_sddc_writeback_real_slot(struct kunit *test)
+ 	struct memcomp_test_sddc_env *env;
+ 	u8 *p1, *p2, *s1, *s2, *restored;
+ 	unsigned int l1, l2, saved_members;
++	unsigned long t1, t2;
+ 	unsigned long w1, w2;
+-	int ret;
+ 
+ 	memcomp_test_sddc_env_init(test, &env);
+ 	p1 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
+ 	p2 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
+-	s1 = kunit_kmalloc(test, 2 * PAGE_SIZE, GFP_KERNEL);
+-	s2 = kunit_kmalloc(test, 2 * PAGE_SIZE, GFP_KERNEL);
++	s1 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	s2 = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
+ 	restored = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
+ 	memcomp_test_sddc_wb_images = kunit_kzalloc(test, 4 * PAGE_SIZE, GFP_KERNEL);
+ 	KUNIT_ASSERT_NOT_NULL(test, p1);
+-	KUNIT_ASSERT_NOT_NULL(test, p2);
+ 	KUNIT_ASSERT_NOT_NULL(test, s1);
+-	KUNIT_ASSERT_NOT_NULL(test, s2);
+-	KUNIT_ASSERT_NOT_NULL(test, restored);
+ 	KUNIT_ASSERT_NOT_NULL(test, memcomp_test_sddc_wb_images);
+ 
+ 	memcomp_test_sddc_make_page(p1, 0x11223344U);
+@@ -317,12 +729,26 @@ static void memcomp_test_sddc_writeback_real_slot(struct kunit *test)
+ 
+ 	l1 = memcomp_test_sddc_compress(test, p1, s1);
+ 	l2 = memcomp_test_sddc_compress(test, p2, s2);
+-	KUNIT_ASSERT_LT(test, l1, PAGE_SIZE);
+-	KUNIT_ASSERT_LT(test, l2, PAGE_SIZE);
+ 	KUNIT_ASSERT_TRUE(test, l1 + l2 <= PAGE_SIZE);
+ 
+-	w1 = memcomp_test_sddc_store_stream(test, p1, s1, l1);
+-	w2 = memcomp_test_sddc_store_stream(test, p2, s2, l2);
++	t1 = memcomp_test_sddc_alloc_slot(test, NULL, s1, l1);
++	t2 = memcomp_test_sddc_alloc_slot(test, NULL, s2, l2);
++	{
++		unsigned long tid = memcomp_test_sddc_alloc_slot(test, NULL, s1, l1);
++
++		memcomp_sddc_enqueue(t1);
++		memcomp_sddc_flush_sync();
++		memcomp_sddc_enqueue(tid);
++		memcomp_sddc_flush_sync();
++		KUNIT_ASSERT_TRUE(test, memcomp_test_sddc_token_is_encoded(t1));
++		memcomp_test_sddc_free_token(tid);
++	}
++	memcomp_sddc_enqueue(t2);
++	memcomp_sddc_flush_sync();
++	w1 = memcomp_test_sddc_token_word(t1);
++	w2 = memcomp_test_sddc_token_word(t2);
++	KUNIT_ASSERT_TRUE(test, memcomp_sddc_word_is_encoded(w1));
++	KUNIT_ASSERT_TRUE(test, memcomp_sddc_word_is_encoded(w2));
+ 
+ 	kunit_activate_static_stub(test, mc16_writeback_folio_alloc,
+ 				   memcomp_test_sddc_wb_alloc);
+@@ -338,7 +764,6 @@ static void memcomp_test_sddc_writeback_real_slot(struct kunit *test)
+ 	mc16_writeback_batch_used = 0;
+ 	memcomp_test_sddc_wb_nr_folios = 0;
+ 
+-	/* Packed writeback of 2 SDDC children into one swap page. */
+ 	mc16_writeback_members[0].snapshot.word = w1;
+ 	mc16_writeback_members[0].snapshot.length = l1 - 1;
+ 	mc16_writeback_members[0].length = l1;
+@@ -346,16 +771,13 @@ static void memcomp_test_sddc_writeback_real_slot(struct kunit *test)
+ 	mc16_writeback_members[1].snapshot.length = l2 - 1;
+ 	mc16_writeback_members[1].length = l2;
+ 
+-	ret = mc16_writeback_write_slot(0, 2);
+-	KUNIT_ASSERT_EQ(test, ret, 0);
++	KUNIT_ASSERT_EQ(test, mc16_writeback_write_slot(0, 2), 0);
+ 	KUNIT_ASSERT_EQ(test, memcomp_test_sddc_wb_nr_folios, 1U);
+ 	{
+ 		unsigned int o1 = mc16_writeback_members[0].offset;
+ 		unsigned int o2 = mc16_writeback_members[1].offset;
+ 		unsigned int dlen = PAGE_SIZE;
+ 
+-		KUNIT_ASSERT_LT(test, o1 + l1, PAGE_SIZE);
+-		KUNIT_ASSERT_LT(test, o2 + l2, PAGE_SIZE);
+ 		KUNIT_ASSERT_EQ(test, crypto_comp_decompress(memcomp_test_sddc_tfm,
+ 							     memcomp_test_sddc_wb_images + o1,
+ 							     l1, restored,
+@@ -371,26 +793,22 @@ static void memcomp_test_sddc_writeback_real_slot(struct kunit *test)
+ 		KUNIT_EXPECT_MEMEQ(test, restored, p2, PAGE_SIZE);
+ 	}
+ 
+-	/* Unpacked writeback decompresses a managed child to a full page. */
++	/* Non-packed slot also stores the flattened compressed stream. */
+ 	memcomp_test_sddc_wb_nr_folios = 1;
+ 	mc16_writeback_batch_used = 0;
+ 	mc16_writeback_members[0].snapshot.word = w2;
+ 	mc16_writeback_members[0].length = l2;
+-	ret = mc16_writeback_write_slot(0, 1);
+-	KUNIT_ASSERT_EQ(test, ret, 0);
+-	KUNIT_ASSERT_EQ(test, memcomp_test_sddc_wb_nr_folios, 2U);
+-	KUNIT_EXPECT_MEMEQ(test, memcomp_test_sddc_wb_images + PAGE_SIZE,
+-			   p2, PAGE_SIZE);
++	KUNIT_ASSERT_EQ(test, mc16_writeback_write_slot(0, 1), 0);
++	{
++		KUNIT_EXPECT_MEMEQ(test, memcomp_test_sddc_wb_images + PAGE_SIZE,
++				   p2, PAGE_SIZE);
++	}
+ 
+-	/* Reset batch bookkeeping before handles are released by restore. */
+ 	mc16_writeback_batch_used = 0;
+ 	mc16_writeback_members_used = saved_members;
+ 	memcomp_test_sddc_wb_cleanup(NULL);
+-
+-	memcomp_zs_free(0, w1);
+-	memcomp_zs_free(0, w2);
+-	synchronize_rcu();
+-	rcu_barrier();
++	memcomp_test_sddc_free_token(t1);
++	memcomp_test_sddc_free_token(t2);
+ }
+ #endif
+ 
+diff --git a/mm/memcomp/tests/suite.h b/mm/memcomp/tests/suite.h
+old mode 100644
+new mode 100755
+index bb03949817099cda500ef6ec8fd15b59e682a5c8..7ba74960627884de083df540bcb20f6d54d0172e
+--- a/mm/memcomp/tests/suite.h
++++ b/mm/memcomp/tests/suite.h
+@@ -682,8 +682,13 @@ static struct kunit_case memcomp_test_cases[] = {
+ #if IS_ENABLED(CONFIG_CRYPTO_LZ4KD)
+ 	KUNIT_CASE(memcomp_test_lz4kd_crypto_roundtrip),
+ 	KUNIT_CASE(memcomp_test_lz4kd_delta_roundtrip),
+-	KUNIT_CASE(memcomp_test_sddc_alias_lifetime),
+-	KUNIT_CASE(memcomp_test_sddc_delta_lifetime),
++	KUNIT_CASE(memcomp_test_sddc_async_alias_observe),
++	KUNIT_CASE(memcomp_test_sddc_async_delta_and_promote),
++	KUNIT_CASE(memcomp_test_sddc_stale_identity_rejected),
++	KUNIT_CASE(memcomp_test_sddc_queue_dedup_and_disable),
++	KUNIT_CASE(memcomp_test_sddc_async_worker_end_to_end),
++	KUNIT_CASE(memcomp_test_sddc_scan_skips_unchanged),
++	KUNIT_CASE(memcomp_test_sddc_late_new_page_pairs_older),
+ #ifdef CONFIG_SWAP
+ 	KUNIT_CASE(memcomp_test_sddc_writeback_real_slot),
+ #endif

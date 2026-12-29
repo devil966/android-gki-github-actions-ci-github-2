@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Tue, 29 Dec 2026 10:30:00 +0800
+Subject: [PATCH 22/23] mm: memcomp: skip encoded slots in background SDDC scan
+
+---
+diff --git a/mm/memcomp/anon_store.h b/mm/memcomp/anon_store.h
+index dcd9edfec718a84f1436e653a001fbeb15749637..8c20fd68ed28e3ccdd4ce8094dc7bf377110d4d3 100644
+--- a/mm/memcomp/anon_store.h
++++ b/mm/memcomp/anon_store.h
+@@ -229,7 +229,7 @@ mc16_anon_refresh_full(struct memcomp_reclaim_ctx **ctxp, const void *src,
+ #endif
+ 		mc16_payload_finish(&refs[i], &tail);
+ 		if (memcomp_sddc_active())
+-			memcomp_sddc_enqueue(refs[i].token);
++			memcomp_sddc_kick_fresh(refs[i].token);
+ 	}
+ #ifdef CONFIG_MEMCOMP_DEBUG_STATS
+ 	memcomp_debug_add(nr_raw, &memcomp_raw_store);
+diff --git a/mm/memcomp/cache_store.h b/mm/memcomp/cache_store.h
+index 56aa280ffc540e44c9073dad42b51ed6725fded2..2f7c9c574216fc127489aae434e67c5c1389a40d 100644
+--- a/mm/memcomp/cache_store.h
++++ b/mm/memcomp/cache_store.h
+@@ -72,7 +72,7 @@ static inline int mc16_cache_store_internal(const void *src,
+ 	/* No pending/resident/OWNER transition or record/member RMW occurs. */
+ 	mc16_cache_publish(out, bytes);
+ 	if (memcomp_sddc_active())
+-		memcomp_sddc_enqueue(out->token);
++		memcomp_sddc_kick_fresh(out->token);
+ 	ret = 0;
+ 	goto out_owner;
+ out_payload:
+diff --git a/mm/memcomp/sddc.h b/mm/memcomp/sddc.h
+old mode 100755
+new mode 100644
+index 6846024ba8e4f6d029f3eaff7e8fcf6ff855e1c5..ced9193f8da31c74239dbf8b65b5ce424cb6c8af
+--- a/mm/memcomp/sddc.h
++++ b/mm/memcomp/sddc.h
+@@ -1291,7 +1291,6 @@ static void memcomp_sddc_enqueue(unsigned long token)
+ 		}
+ 	}
+ 	spin_unlock_irqrestore(&memcomp_sddc_queue_lock, flags);
+-	WRITE_ONCE(memcomp_sddc_idle_rounds, 0);
+ 	if (READ_ONCE(memcomp_sddc_enabled)) {
+ 		if (READ_ONCE(memcomp_sddc_q_count) >= MEMCOMP_SDDC_BATCH_SIZE)
+ 			mod_delayed_work(system_freezable_power_efficient_wq,
+@@ -1303,6 +1302,12 @@ static void memcomp_sddc_enqueue(unsigned long token)
+ 	}
+ }
+ 
++static void memcomp_sddc_kick_fresh(unsigned long token)
++{
++	WRITE_ONCE(memcomp_sddc_idle_rounds, 0);
++	memcomp_sddc_enqueue(token);
++}
++
+ static bool memcomp_sddc_enqueue_scan(unsigned long token)
+ {
+ 	struct memcomp_ref ref;
+@@ -1315,7 +1320,8 @@ static bool memcomp_sddc_enqueue_scan(unsigned long token)
+ 		unsigned long w = smp_load_acquire(&ref.slot->word);
+ 		u32 len = READ_ONCE(ref.slot->length) + 1U;
+ 
+-		if (mc16_flags_state(ref.slot->flags) == MC16_STORED && w)
++		if (mc16_flags_state(ref.slot->flags) == MC16_STORED && w &&
++		    !memcomp_sddc_word_is_encoded(w))
+ 			fp = memcomp_sddc_payload_fp(w, len);
+ 		mc16_ref_put(&ref);
+ 	}
+@@ -1363,40 +1369,40 @@ static void memcomp_sddc_queue_flush_all(void)
+ 
+ static unsigned int memcomp_sddc_refill_scan(unsigned int budget)
+ {
+-	unsigned int added = 0, scanned = 0, used = 0;
++	unsigned int added = 0, scanned = 0, used = 0, probes = 0;
+ 
+-	while (scanned < budget) {
++	while (scanned < budget && probes < budget * 4) {
+ 		struct memcomp_ref ref;
+ 		enum mc16_scan_result res;
+-		unsigned long flags;
+-		unsigned int cur_pending;
+ 		u16 fl;
+ 
+-		spin_lock_irqsave(&memcomp_sddc_queue_lock, flags);
+-		cur_pending = memcomp_sddc_q_count;
+-		spin_unlock_irqrestore(&memcomp_sddc_queue_lock, flags);
+-		if (cur_pending >= MEMCOMP_SDDC_BATCH_SIZE * 4)
++		if (memcomp_sddc_pending_count() >= MEMCOMP_SDDC_BATCH_SIZE * 4)
+ 			break;
+ 
+-		if (memcomp_sddc_scan_cursor >= MC16_SCAN_END_CURSOR)
+-			memcomp_sddc_scan_cursor = 0;
++		if (memcomp_sddc_scan_cursor >= MC16_SCAN_END_CURSOR ||
++		    !memcomp_sddc_scan_cursor)
++			memcomp_sddc_scan_cursor = MC16_CLUSTER_SLOTS;
+ 		res = mc16_scan_next(&memcomp_sddc_scan_cursor, 64, &ref, &used);
+-		scanned += used;
+-		if (res == MC16_SCAN_END) {
+-			memcomp_sddc_scan_cursor = 0;
+-			break;
+-		}
+-		if (res == MC16_SCAN_BUDGET)
+-			break;
++		probes++;
++		scanned += used ? used : 64;
+ 		if (ref.slot) {
+ 			u32 t2 = ref.token;
++			unsigned long w;
+ 
+ 			fl = smp_load_acquire(&ref.slot->flags);
++			w = READ_ONCE(ref.slot->word);
+ 			mc16_ref_put(&ref);
+-			if (mc16_flags_state(fl) == MC16_STORED && t2 &&
++			if (mc16_flags_state(fl) == MC16_STORED && w &&
++			    !memcomp_sddc_word_is_encoded(w) && t2 &&
+ 			    memcomp_sddc_enqueue_scan(t2))
+ 				added++;
+ 		}
++		if (res == MC16_SCAN_END) {
++			memcomp_sddc_scan_cursor = 0;
++			break;
++		}
++		if (memcomp_sddc_scan_cursor >= MC16_SCAN_END_CURSOR)
++			memcomp_sddc_scan_cursor = 0;
+ 	}
+ 	return added;
+ }
+diff --git a/mm/memcomp/tests/lz4kds_test.h b/mm/memcomp/tests/lz4kds_test.h
+index 76843dce7245cdbed2fc5d0133456d86e1252cbf..ec51adf0ded532f721aa80bf6a0b1d77b7895218 100644
+--- a/mm/memcomp/tests/lz4kds_test.h
++++ b/mm/memcomp/tests/lz4kds_test.h
+@@ -598,6 +598,15 @@ static void memcomp_test_sddc_scan_skips_unchanged(struct kunit *test)
+ 	KUNIT_ASSERT_GT(test, (u64)atomic64_read(&memcomp_sddc_scan_skipped),
+ 			before_skips);
+ 
++	/* Now convert t1 via a duplicate -> t1 becomes BASE; scan must skip encoded BASE too. */
++	{
++		unsigned long t_dup = memcomp_test_sddc_alloc_slot(test, NULL, s1, l1);
++
++		memcomp_sddc_enqueue(t_dup);
++		memcomp_sddc_flush_sync();
++		KUNIT_ASSERT_TRUE(test, memcomp_test_sddc_token_is_encoded(t1));
++		memcomp_test_sddc_free_token(t_dup);
++	}
+ 	/* refill_scan must report 0 newly-added tokens when everything is observed. */
+ 	memcomp_sddc_scan_cursor = 0;
+ 	KUNIT_ASSERT_EQ(test, memcomp_sddc_refill_scan(128), 0U);

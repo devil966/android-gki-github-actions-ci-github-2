@@ -24,6 +24,10 @@ fi
 
 git -C "$COMMON" diff --check
 grep -q '^CONFIG_MEMCOMP=y$' "$COMMON/arch/arm64/configs/gki_defconfig"
+grep -q '^CONFIG_CRYPTO_LZ4KD=y$' "$COMMON/arch/arm64/configs/gki_defconfig" || {
+    echo "gki_defconfig does not enable CONFIG_CRYPTO_LZ4KD" >&2
+    exit 1
+}
 grep -q '^# CONFIG_ZRAM is not set$' "$COMMON/arch/arm64/configs/gki_defconfig"
 grep -q '^# CONFIG_ZSWAP is not set$' "$COMMON/arch/arm64/configs/gki_defconfig"
 if grep -q 'drivers/block/zram/zram.ko' "$COMMON/modules.bzl"; then
