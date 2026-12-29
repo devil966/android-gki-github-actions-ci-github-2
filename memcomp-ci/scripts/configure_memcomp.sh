@@ -32,7 +32,7 @@ make -C "$COMMON" O="$tmp_dir" ARCH=arm64 LLVM=1 olddefconfig >/dev/null
 # (rfkill first), which leaves wifi/bluetooth unloadable and the device stuck
 # on the boot animation. MODULE_SIG and MODVERSIONS both stay enabled.
 "$COMMON/scripts/config" --file "$tmp_dir/.config" --disable MODULE_SIG_PROTECT
-for symbol in TCP_CONG_ADVANCED TCP_CONG_BBR TCP_CONG_CUBIC NET_SCH_FQ DEFAULT_BBR; do
+for symbol in TCP_CONG_ADVANCED TCP_CONG_BBR TCP_CONG_ROCCET TCP_CONG_CUBIC NET_SCH_FQ DEFAULT_BBR; do
     "$COMMON/scripts/config" --file "$tmp_dir/.config" --enable "$symbol"
 done
 for symbol in DEFAULT_CUBIC TCP_CONG_BIC TCP_CONG_WESTWOOD TCP_CONG_HTCP; do
@@ -48,6 +48,7 @@ for line in \
     'CONFIG_CRYPTO_LZ4KD=y' \
     'CONFIG_TCP_CONG_ADVANCED=y' \
     'CONFIG_TCP_CONG_BBR=y' \
+    'CONFIG_TCP_CONG_ROCCET=y' \
     'CONFIG_TCP_CONG_CUBIC=y' \
     'CONFIG_NET_SCH_FQ=y' \
     'CONFIG_DEFAULT_BBR=y' \
@@ -90,6 +91,10 @@ grep -Fqx 'CONFIG_MEMCOMP=y' "$COMMON/arch/arm64/configs/gki_defconfig" || {
 }
 grep -Fqx 'CONFIG_CRYPTO_LZ4KD=y' "$COMMON/arch/arm64/configs/gki_defconfig" || {
     echo "savedefconfig dropped CONFIG_CRYPTO_LZ4KD=y" >&2
+    exit 1
+}
+grep -Fqx 'CONFIG_TCP_CONG_ROCCET=y' "$COMMON/arch/arm64/configs/gki_defconfig" || {
+    echo "savedefconfig dropped CONFIG_TCP_CONG_ROCCET=y" >&2
     exit 1
 }
 if grep -Eq '^CONFIG_ZRAM=|^CONFIG_ZSWAP=' "$COMMON/arch/arm64/configs/gki_defconfig"; then
