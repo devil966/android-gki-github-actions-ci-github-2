@@ -1,122 +1,166 @@
-# 酷安发布文案
+# 酷安发布文案（v0.3.0-preview.1 最新版）
 
-> 发布前确认：仓库目前是私有状态时，请先公开仓库或替换下面的 GitHub 地址，
-> 否则酷安读者无法访问。不要公开原厂 `boot`/`vendor_boot` 或包含个人设备
-> 数据、设备序列号的日志。
+> 发布前检查：GitHub 仓库 `devil966/android-gki-github-actions-ci-github-2` 和 Release `v0.3.0-preview.1` 已确认公开可访问（未登录 HTTP 200）。
+> 本文所有性能/压缩数据均区分“本机实测”与“合成微基准”，没有长期续航对照的数据不吹百分比。配图建议用手机终端跑 `su -c cat /sys/kernel/mm/memcomp/sddc` 和 `memcomp_selftest` 的实拍截图（注意遮住序列号等隐私信息）。
 
-## 标题
+---
 
-把 Linux 6.12 的 memcomp 搬到小米 14：Android 14 GKI 6.1 移植与真机验证
+## 标题（三选一）
 
-## 正文
+1. 【小米14】把 Linux 6.12 memcomp 塞进 HyperOS：内置 LZ4KDS 去重 + 7.3 内核优化，无 zram 也能压内存
+2. 小米14 自编译内核分享：去 zram 换 memcomp（LZ4KDS/SDDC），附 BBR 与三批 7.3 回移补丁
+3. 让 16G 内存更会省：小米 14 memcomp 内核 v0.3 预览版，支持 LZ4KDS 去重与 7.3 调度/内存回收优化
 
-先说结论：**memcomp 已经在一台小米 14（houji）上成功启动并完成
-pageout/refault 验证**。当前实测环境是 Android 14 / OS4.0.2.0.XNCCN /
-内核 build 16012876（GKI 6.1.157，KMI android14-11）。
+## 正文（直接复制发布）
 
-先把限定条件写清楚：这是**开发者预览**，目前只验证了一台设备、一套固件和
-一次冷启动后的短期运行；没有做长时间内存压力、续航或真实应用性能对比。
-刷机会修改 `boot` 和 `vendor_boot`，请先备份原厂两个分区，不建议直接拿来
-当主力日用。
+先把最重要的限制放最前面：
 
-【memcomp 是什么】
+**本帖是开发者预览版，目前只在我的这台小米 14（houji，HyperOS `OS4.0.2.0.XNCCN`，内核 build `16012876`，KMI `android14-11`，槽位 `_b`）上验证过。**
+刷机要动 `boot` 和 `vendor_boot`，动手前请先备份你自己的原厂两个分区。不同 OTA 版本不要直接刷成品镜像，拿 Release 里的 `Image` 套你自己的原厂 boot 重打包。跨版本、跨机型直接刷挂了概不负责，但下面写了完整的救砖回滚方法。
 
-memcomp 不是又一个 swap 块设备，也不是 zram 的包装。它直接在内核内存管理
-路径里压缩匿名页和 shmem 页，把压缩数据放进内存，在页表里写入 token；
-再次访问时触发缺页并解压回映射。没有交换区时也能工作；配置交换区后，冷页
-还可以写回磁盘。
-
-这个方向来自 nakixii 的 Linux 6.12 RFC：
-
-- 项目：https://github.com/nakixii/memcomp
-- 上游分支：https://github.com/nakixii/linux/tree/memcomp/series-v1
-- 原始酷安介绍：https://www.coolapk.com/feed/75125846
-
-我做的是 Android 14 / ACK 6.1.157（r29）的移植和设备端验证，不是 memcomp
-原作者。
-
-【这次做了哪些事】
-
-- 把 memcomp 整理成 17 个可以按顺序应用到 ACK 6.1 的补丁。
-- 使用 `CONFIG_MEMCOMP=y`、`CONFIG_ZSMALLOC=y`、`CONFIG_CRYPTO_ZSTD=y`，
-  并关闭 `CONFIG_ZRAM`、`CONFIG_ZSWAP`。
-- 保留 `CONFIG_MODULE_SIG=y` 和 `CONFIG_MODVERSIONS=y`，但关闭
-  `CONFIG_MODULE_SIG_PROTECT`。原因是原厂 `system_dlkm` 模块由厂商密钥签名，
-  自编译内核无法复现；开启保护会先拒绝 `rfkill.ko`，最后导致 Wi-Fi/蓝牙
-  模块加载失败、开机卡动画。这个取舍不影响 KMI 符号表。
-- 修正 GKI 模块清单、`vendor_boot` 中的 `zram.ko` / `zsmalloc.ko`，并在
-  boot cmdline 加上 `module_blacklist=zram,zsmalloc`，防止原厂 `system_dlkm`
-  或 KernelSU 模块再次把它们加载回来。
-- 搭建 GitHub Actions：同时构建 baseline 和 candidate，自动比对 KMI/CRC，
-  运行 QEMU KUnit，并保留完整产物。
-
-【实测数据】
-
-- KMI：baseline 与 candidate 各 **8811** 个符号，missing 0 / added 0 /
-  changed 0；6 个 `zs_*` 和 `module_layout` 的 CRC 全部匹配。
-- ABI 报告：`abi_symbollist`、`abi_symbollist.report`、`abi.stg` 两侧
-  SHA-256 完全一致。
-- KUnit（x86_64 QEMU）：**476 项，437 通过，39 跳过，0 失败**。
-- 真机启动：`sys.boot_completed=1`、开机动画停止；dmesg 出现
-  `memcomp: using zstd`。
-- 运行时：`compressor=zstd`、`exec_mode=page`；zram 块设备 0、`zram` 模块
-  0、`zsmalloc` 外部模块 0、`node_cache=1`；`rfkill`、`cfg80211`、
-  `mac80211`、`bluetooth` 全部正常加载。
-- 真机 selftest：**3 通过、5 跳过、0 失败**。其中：
-
-```text
-ok 1 PAGEOUT: 256 memcomp PTEs (type 27), 0 present
-ok 2 PAGEOUT/refault data integrity (all bytes)
-ok 3 refault pagemap: all pages present, not swapped
-```
-
-5 个跳过项是因为当前测试环境没有 active swap，且默认不执行 swapoff，不是
-失败。
-
-- 稳定性：启动 ID 在 uptime 104 秒到 314 秒间保持不变，crash buffer 0 行，
-  `cnd` 与 `system_server` 正常。
-
-【项目地址与成品】
-
-GitHub：https://github.com/devil966/android-gki-github-actions-ci-github-2
-
-成品下载：https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.1.0-preview.1
-
-仓库包含 17 个补丁、Actions 工作流、KMI/CRC 比对脚本、boot/vendor_boot
-重打包与校验工具、完整安装/回滚文档，以及这次验证的原始记录。Release 中
-提供 `boot_b_memcomp.img`、`vendor_boot_b_memcomp.img`、`Image`、
-`memcomp_selftest`、`SHA256SUMS.txt` 和完整 zip 包。
-
-成品只适用于 Xiaomi 14 / Android 14 / `OS4.0.2.0.XNCCN` / build
-`16012876`；boot/vendor_boot 基于该版本原厂镜像修改，请先校验 SHA-256 并
-备份自己的原厂分区。其他固件版本请从自己的原厂镜像重新生成。
-
-【目前还不能证明什么】
-
-- 只测了单设备、单固件，没测多轮冷启动和长时间压力。
-- 真机目前没有 active swap，swap-cache、写回和 swapoff 路径还未上机覆盖。
-- 上游白皮书有 memcomp 的延迟/内存收益数据，但**本次没有在小米 14 上做
-  zram 对照 benchmark**，所以我不把上游数字当成自己的真机性能结论。
-- 仍然依赖实验补丁；OTA 后不能复用旧镜像。
-
-后续会继续做长时间稳定性、不同固件和与 zram 的对照测试。欢迎拿到同版本
-设备的人一起验证，但请先备份原厂 `boot_b` / `vendor_boot_b`，并把机型、
-系统版本、内核 build 和失败日志一起反馈。
-
-## 短版（动态/转发）
-
-把 Linux 6.12 的 memcomp 内存压缩后端移植到了小米 14 的 Android 14 GKI
-6.1 内核并完成真机验证：KMI 8811 个符号零差异，KUnit 476 项 0 失败，
-真机 pageout/refault 通过，观测到 256 个 memcomp PTE（type 27）。
-
-目前是开发者预览：只测了一台 houji / OS4.0.2.0.XNCCN / build 16012876，
-还没做长期压力和与 zram 的性能对照。项目、补丁和成品已放 GitHub：
+项目仓库（源码补丁、CI、打包工具、文档全公开）：
 https://github.com/devil966/android-gki-github-actions-ci-github-2
 
-memcomp 原作者：https://github.com/nakixii/memcomp
+成品下载（`v0.3.0-preview.1`）：
+https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.3.0-preview.1
 
-## 发布前检查
+---
 
-1. 确认 GitHub 仓库与 Releases 页面在未登录浏览器中也能访问。
-2. 不要把个人的原厂备份、日志、设备序列号或账户信息打包上传。
-3. 在帖子开头保留“开发者预览、仅验证单一固件、刷机前备份”的提示。
+【一、这是什么？跟 zram / zram-lz4kds 模块有什么区别】
+
+一句话：把 Linux 6.12 的 **memcomp** 内存压缩后端，完整移植到了小米 14 的 **Android 14 GKI 6.1.157** 上，并且默认用上了 **LZ4KDS**（内置 LZ4KD + SDDC v2 跨页去重/增量压缩）。
+
+- **memcomp 不是 zram 套壳**：没有 `/dev/zram0` 块设备，也不用挂 swap 分区。它直接在内核缺页/回收路径里压缩匿名页和 shmem 页，把压缩数据放进 zsmalloc 池，在页表里写入 memcomp token；下次访问触发缺页再解压映射回来。平时看不到 zram 块设备，但压缩换出确实在发生。
+- **内置四种压缩器可选**：`lz4kds`（本版默认）、`lz4kd`、`lz4`、`zstd`。通过 boot cmdline 的 `memcomp.compressor=` 选择，启动完成后锁定，不依赖第三方压缩模块。
+- **SDDC v2 跨页去重**：Android 后台挂得多，很多 App 的只读数据、so 映射、堆页内容是重复或只差几个字节。SDDC 在后台低优先级异步观察已经压好的页，把相同页直接合并成 alias 共享同一份物理内存，相似页用增量（delta）编码只存差异，前台压缩路径不增加额外编码延迟。
+
+原始 memcomp 项目来自 nakixii（向原作者致谢，我只做 6.1 GKI 移植与手机端适配）：
+- 原项目：https://github.com/nakixii/memcomp
+- 上游分支：https://github.com/nakixii/linux/tree/memcomp/series-v1
+- 酷安原介绍帖：https://www.coolapk.com/feed/75125846
+
+---
+
+【二、这版内核里都有什么】
+
+1. memcomp 本体 + LZ4KDS（SDDC v2）
+- 去掉 `zram.ko` / `zsmalloc.ko` 外置模块（`vendor_boot` 里已移除并重写加载表，boot cmdline 也加了黑名单），压缩后端直接内建在内核里。
+- SDDC v2 是我补强的版本：后台异步观察队列、Head/Tail 内容采样与匹配度排序、普通在池页原地提升为共享参照源（不额外复制一份浪费内存）、重复任务去重、编码页跳过扫描防空转。
+- 自带 `sddc` 计数器实时查去重效果和自检状态（下文有实测截图数据）。
+
+2. Linux 7.3 内核优化回移（共三批，另含一项明确标注的 7.4 稳定性修复）
+全部在 6.1 代码结构上做了等价适配，保持 KMI 和模块 CRC 不变：
+- 第一批：MGLRU 优先保护可执行代码页（减少应用切回来代码段被回收重读）、修复 MGLRU 不可回收页处理路径、zsmalloc `zs_free()` 把物理页归还挪到全局锁外（针对 6.1 锁模型安全改写，不是硬抄上游无锁代码）。
+- 第二批：跨核同步 IPI（`smp_call_function_single`）等待前提前放开抢占、F2FS checkpoint NAT 预读与缓存覆盖写快路径、futex 预计算哈希掩码、MGLRU 页表扫描不再阻塞 `process_mrelease`、kswapd boost 期间不累计失败次数，以及一项上游合入于 7.4 的 MGLRU 页类型计数一致性修复（`766f584cb627`）。
+- 第三批：epoll 热路径惰性 timer slack、COW 缺页减少冗余 `lru_add_drain`、文件读缓存批量查找减少 XArray 迭代、swap 预读去多余 drain、F2FS GC 定期下发 I/O plug 与 extent 缓存回收减少冗余扫描。
+- 诚实说明：像 F2FS 覆盖写、futex、4K 随机读这几项，我在本机合成压测里没有测出超过正常波动的稳定提升，保留是因为逻辑干净、风险低，不拿它们吹跑分。
+
+3. 网络与调度配套
+- 内核默认 TCP 拥塞控制已改为 **BBR**（`CONFIG_TCP_CONG_BBR=y`）。
+- 开启 MGLRU（`lru_gen` 默认 `0x0003`）。
+- 仓库 `tools/95_memcomp_tune.sh` 提供开机自启脚本（KernelSU 模块的 `service.d` 可直接用），开机后自动确保 `bbr`、`default_qdisc=fq`（配合 BBR 做公平队列调度）和 MGLRU 生效。注：系统 `default_qdisc` 重启会恢复 `pfifo_fast`，这个脚本专门解决重启持久化。
+
+4. 兼容性关键处理（为什么之前自编译内核会卡开机）
+- 保持 `CONFIG_MODULE_SIG=y` 和 `CONFIG_MODVERSIONS=y` 不动，只关闭 `CONFIG_MODULE_SIG_PROTECT`。原因：原厂 `system_dlkm` 里的 `rfkill.ko` 等模块是厂商密钥签名的，开着 `MODULE_SIG_PROTECT` 会直接拒绝加载，连锁导致 Wi-Fi/蓝牙模块报 Unknown symbol、开机卡动画。
+- 保留原厂内核版本字符串 `6.1.157-android14-11-g14047afecd8b-ab16012876`（无多余 `+` 号），KMI 8811 个导出符号零增删改，`zs_*` 和 `module_layout` CRC 与原厂完全一致，原厂 `.ko` 正常全量加载。
+
+---
+
+【三、实测数据（真机刚跑出来的，不吹虚的）】
+
+1. 编译与内核测试（GitHub Actions 官方正式构建 `52462292136`，非本地手搓未测版）
+- KMI 检查：baseline 与 candidate 各 **8811** 个符号，`missing 0 / added 0 / changed 0`；6 个 `zs_*` 符号与 `module_layout` CRC 全部匹配。
+- 云端 KUnit（QEMU x86_64）：**491 项测试，452 通过、39 跳过、0 失败**。
+- CI 链接：https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52462292136
+
+2. 本发布成品真机验收（直接刷 Release 的 `boot_b_memcomp.img` 冷启动，并连续运行 30 分钟）
+- 正常开机进桌面，`lsmod` 共 **499** 个模块（原厂模块全载，无 `disagrees about version`），Wi-Fi、蓝牙、基带正常。
+- 运行时状态：`compressor=lz4kds`、`exec_mode=page`、TCP `bbr`、`default_qdisc=fq`（开机脚本已自动设置）、MGLRU `0x0003`。
+- 真机 `memcomp_selftest`（默认非破坏性模式）：**`pass:3 fail:0 skip:5 error:0`**，256 个 memcomp PTE（type 27）换出与 refault 数据完整性全部通过。5 项跳过是因为当前无 active swap 且默认禁止执行 swapoff，不是报错。
+
+3. LZ4KDS + SDDC v2 去重压缩实测（连续开机约 30 分钟、`uptime` 1827 秒、日常后台不清的真实负载下读取同一时刻计数器）
+- `stat`（逻辑压缩页字节 / LZ4KD 压缩流合计 / zsmalloc 物理池占用）：
+  `1200312320 / 349430078 / 307970048`
+  - 池内逻辑数据约 **1144.7 MiB**，LZ4KD 单页压缩流合计 **333.2 MiB（29.11%）**。
+  - 再算上 SDDC 去重/增量实际省掉的 **84.8 MiB**（`saved_bytes=88959480`），扣除共享与增量收益后的有效压缩流约 **248.4 MiB，相当于原始逻辑数据的 21.70%**。
+  - zsmalloc 实际占用的物理内存池为 **293.7 MiB（25.66%）**——也就是说用不到 300MB 物理内存装下了 1.12GB 的压缩页。
+- 同期 `sddc` 计数：`aliases 33655`（3.3 万多次完全重复页直接共享）、`deltas 33164`（3.3 万多次增量编码），`proof_failures=0`（编码后解码自检零错误）。
+- 注意口径：21.70% 是“扣除 SDDC 共享/增量节省后的有效压缩流占逻辑页比例”，25.66% 是“zsmalloc 物理池占逻辑页比例”（含 zsmalloc 槽位对齐等开销），两个口径都如实列出，跟单看压缩流或只看池大小的说法不一样。
+
+4. 7.3 优化里测出明确收益的合成微基准（注意：这是微基准，不等于游戏帧率直接提升百分比）
+- 跨核同步 IPI 长尾：`smp_call_function_single` 触发的跨核 `perf_read` p99 从第二批之前的 **21.35 µs** 降到约 **3.5–3.9 µs**（多次复测一致）。
+- epoll 立即返回热路径（CPU7 锁定 3.30GHz 交叉测试，每轮 200 万次）：单次调用从约 **331 ns** 降到约 **278 ns**（约快 16%）。
+
+---
+
+【四、怎么刷（仅限完全同固件版本）】
+
+适用版本核对（必须一模一样才直接刷成品）：
+- 机型：小米 14（`houji`），不是 14 Pro，也不是红米 K80 至尊版
+- 系统：`OS4.0.2.0.XNCCN`（Android 14）
+- 内核版本：`6.1.157-android14-11-g14047afecd8b-ab16012876`（build `16012876`）
+- Bootloader 已解锁，已 Root（KernelSU），当前槽位为 `_b`（`adb shell getprop ro.boot.slot_suffix` 确认）
+
+刷前必做：
+1. 先备份你自己的 `boot_b` 和 `vendor_boot_b`（例如用 KernelSU/Root 工具 `dd` 出来存电脑）。
+2. 如果装了会自己加载 `zram.ko` 的 KernelSU 模块（比如 `comicfly_zram_lz4kds`），先在模块目录 `touch disable` 禁用它再刷！否则会跟内置压缩后端冲突。
+3. 下载 Release 里的 `boot_b_memcomp.img`、`vendor_boot_b_memcomp.img`、`memcomp_selftest`，对照 `SHA256SUMS.txt` 校验文件没下坏。
+
+刷入命令（电脑 adb / fastboot 操作）：
+
+```powershell
+adb reboot bootloader
+fastboot getvar current-slot
+fastboot getvar unlocked
+
+fastboot flash boot_b boot_b_memcomp.img
+fastboot flash vendor_boot_b vendor_boot_b_memcomp.img
+fastboot reboot
+```
+
+（fastboot 如果先打印一句 `Fetching super ... unknown command` 不用慌，只要后面 `Sending` / `Writing` 是 `OKAY` 就行。）
+
+想让重启后 `fq` 和 MGLRU 也一直保持，把仓库 `tools/95_memcomp_tune.sh` 放到 `/data/adb/service.d/95_memcomp_tune.sh` 并 `chmod 755`（或用 KernelSU 模块的 `service.d` 打包刷入）。重启后执行 `cat /proc/sys/net/core/default_qdisc` 看到 `fq` 即生效。
+
+开机后自查是否生效（需要 `su`，部分 SELinux 规则下普通 shell 读 `/sys/kernel/mm/memcomp` 会被拒）：
+
+```sh
+su
+cat /sys/kernel/mm/memcomp/compressor    # 应输出 lz4kds
+cat /sys/kernel/mm/memcomp/sddc          # 查看 aliases / deltas / saved_bytes
+cat /sys/kernel/mm/memcomp/stat          # 逻辑页字节 / 压缩流字节 / 物理池字节
+```
+
+自检程序（千万别加 `--allow-swapoff` 之类的参数，默认模式就是无损安全的）：
+
+```powershell
+adb push memcomp_selftest /data/local/tmp/memcomp_selftest
+adb shell chmod 755 /data/local/tmp/memcomp_selftest
+adb shell su -c "/data/local/tmp/memcomp_selftest"
+```
+
+想换别的压缩器（比如纯 `zstd` 或 `lz4`）怎么办？
+下载 Release 的 `Image`，用仓库 `tools/boot_tool.py` 在你自己的原厂 `boot` 上重打包，改 cmdline 末尾参数即可（不要跨固件套成品 boot）：
+
+```powershell
+python tools/boot_tool.py boot-repack --src stock_boot.img --kernel Image --cmdline "module_blacklist=zram,zsmalloc memcomp.compressor=zstd" --out boot_zstd.img
+```
+
+【五、卡开机 / 想退回原厂怎么救】
+
+- 卡第一屏米兔 Logo 或开机动画超过 2 分钟进不去：长按 **电源键 + 音量下键 10–15 秒**，强制进米兔 FASTBOOT 模式（连不上正常系统 ADB 也能进 fastboot）。
+- 确认 `fastboot getvar current-slot` 还是 `b` 后，刷回你备份的原厂镜像：
+
+```powershell
+fastboot flash boot_b boot_b_stock.img
+fastboot flash vendor_boot_b vendor_boot_b_stock.img
+fastboot reboot
+```
+
+（只刷回原厂 `boot_b` 通常也能恢复原厂启动，因为 cmdline 黑名单解除了、原厂 `zram` 链路会恢复；但建议成对刷回最干净。）
+
+【六、目前还没做到 / 不保证的事】
+
+- 无 active swap 状态下，磁盘 swap 写回和 swapoff 分支没在真机破坏性测过（selftest 默认跳过那 5 项就是这个原因）。
+- 没有做几十个小时的长期压力老化，也没有做严格的同亮度/同信号/同室温续航 AB 对照。我日常不清后台用下来后台驻留和流畅度主观更好，但“续航提升百分之几”这种话没有实测对照我不说。
+- 代码和成品全是公开的，欢迎同固件版本的老哥刷机反馈（反馈问题时请带上 `OS` 版本、内核 build、`dmesg` 和 `/sys/kernel/mm/memcomp/sddc` 输出）。其他版本/机型请勿直接刷成品，想移植可以基于仓库补丁自行适配。
