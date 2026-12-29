@@ -31,7 +31,7 @@
 - SDDC v2（`lz4kds`）：后台异步观察队列（前台写入零额外同步编码开销）、Head/Tail 采样与扩展匹配排序、普通在池页原地提升为共享源（不额外复制一份）、alias 共享与增量 delta 压缩、无效任务去重与空转扫描跳过。可通过 `/sys/kernel/mm/memcomp/sddc` 查看运行计数。
 
 ### 网络与回收
-- 内置 `CONFIG_TCP_CONG_BBR=y`，默认拥塞控制为 `bbr`；保留 `CONFIG_NET_SCH_FQ=y`（系统 `default_qdisc` 保持原厂默认 `pfifo_fast`，需要 `fq` 可自行设置）。
+- 内置 `CONFIG_TCP_CONG_BBR=y`，默认拥塞控制为 `bbr`；保留 `CONFIG_NET_SCH_FQ=y`。内核编译默认 `default_qdisc` 保持原厂默认 `pfifo_fast`；仓库附带 `tools/95_memcomp_tune.sh` 开机脚本，可在开机后自动设置 `bbr`、`fq` 和 MGLRU（见安装文档第 10 节）。
 
 ### Linux 7.3（及一项标注的 7.4）安全回移补丁
 全部满足 KMI 8811 符号零差异（`missing 0 / added 0 / changed 0`）和 `module_layout` / `zs_*` CRC 完全不变：
@@ -61,7 +61,7 @@
 .github/workflows/memcomp_phase2.yml   CI：baseline/candidate、KUnit、KMI/CRC 校验
 memcomp-patches/                      按文件名排序应用的 0001–0027 个 ACK 6.1 移植补丁
 memcomp-ci/scripts/                   打补丁、规范化配置、收集产物、KMI/CRC 比对
-tools/                                boot/vendor_boot 重打包、镜像校验、IKCONFIG 提取
+tools/                                boot/vendor_boot 重打包、镜像校验、IKCONFIG 提取、95_memcomp_tune.sh 开机脚本
 docs/                                 安装、验证、发布记录与酷安文案
 ```
 

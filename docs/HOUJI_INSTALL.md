@@ -157,6 +157,35 @@ fastboot reboot
 
 `boot_b` 单独回滚也可恢复系统启动（因 `boot` cmdline 黑名单解除、`vendor_boot` 内 `zram.ko` 加载链即恢复）；确认原厂正常后再恢复之前禁用的第三方模块。
 
+
+## 10. 可选：开机自动保持 BBR + fq + MGLRU
+
+内核默认 TCP 拥塞控制已是 `bbr`，但系统启动后 `net.core.default_qdisc` 仍可能保持原厂默认 `pfifo_fast`（BBR 搭配 `fq` 队列调度效果更好），部分系统场景也会重置 MGLRU 开关。
+
+仓库提供已在真机验证的开机脚本 [`tools/95_memcomp_tune.sh`](../tools/95_memcomp_tune.sh)（LF 换行），作用：
+- 等待 `sys.boot_completed=1` 后再等 10 秒；
+- 设置 TCP 拥塞控制为 `bbr`；
+- 设置新网络队列默认 qdisc 为 `fq`（不改动厂商已有的 `mq` 硬件队列实例）；
+- 开启 MGLRU（`0x3`）；
+- 把结果写入 `/data/local/tmp/memcomp_tune.log` 方便排查。
+
+手动安装（KernelSU 已 Root）：
+
+```powershell
+adb push tools/95_memcomp_tune.sh /data/local/tmp/95_memcomp_tune.sh
+adb shell 'su -c "cp /data/local/tmp/95_memcomp_tune.sh /data/adb/service.d/95_memcomp_tune.sh && chmod 755 /data/adb/service.d/95_memcomp_tune.sh && rm /data/local/tmp/95_memcomp_tune.sh"'
+```
+
+下次开机后验证：
+
+```powershell
+adb shell cat /proc/sys/net/ipv4/tcp_congestion_control
+adb shell cat /proc/sys/net/core/default_qdisc
+adb shell cat /sys/kernel/mm/lru_gen/enabled
+```
+
+预期依次输出 `bbr`、`fq`、`0x0003`。删除该文件即可恢复系统默认。
+
 ## 9. 后续 OTA
 
 本方案绑定 KMI、build `16012876` 与原厂 `boot` / `vendor_boot`。系统 OTA 后严禁继续使用旧镜像，必须从新固件重新提取原厂镜像、核对 KMI 并重新重打包。
