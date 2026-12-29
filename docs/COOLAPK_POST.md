@@ -1,6 +1,6 @@
-# 酷安发布文案（v0.3.1-preview.1 最新版）
+# 酷安发布文案（v0.3.2-preview.1 最新版）
 
-> 发布前检查：GitHub 仓库 `devil966/android-gki-github-actions-ci-github-2` 与 Release `v0.3.1-preview.1` 发布后确认公开可访问，（本脚本发布前已核对公开访问）并确认旧版 `v0.3.0-preview.1` 页面保留。
+> 发布前检查：GitHub 仓库 `devil966/android-gki-github-actions-ci-github-2` 与 Release `v0.3.2-preview.1` 发布后确认公开可访问，（本脚本发布前已核对公开访问）并确认旧版 `v0.3.0-preview.1` 页面保留。
 > 本文所有性能/压缩数据均区分“本机实测”与“合成微基准”，没有长期续航对照的数据不吹百分比。配图建议用手机终端跑 `su -c cat /sys/kernel/mm/memcomp/sddc` 和 `memcomp_selftest` 的实拍截图（注意遮住序列号等隐私信息）。
 
 ---
@@ -9,7 +9,7 @@
 
 1. 【小米14】把 Linux 6.12 memcomp 塞进 HyperOS：内置 LZ4KDS 去重 + 7.3 内核优化，无 zram 也能压内存
 2. 小米14 自编译内核分享：去 zram 换 memcomp（LZ4KDS/SDDC），附 BBR、三批 7.3 回移与 MGLRU 修正补丁
-3. 让 16G 内存更会省：小米 14 memcomp 内核 v0.3.1 预览版，支持 LZ4KDS 去重与 7.3 内存回收优化
+3. 让 16G 内存更会省：小米 14 memcomp 内核 v0.3.2-preview.1 预览版，支持 LZ4KDS 去重与 7.3 内存回收优化
 
 ## 正文（直接复制发布）
 
@@ -21,11 +21,40 @@
 项目仓库（源码补丁、CI、打包工具、文档全公开）：
 https://github.com/devil966/android-gki-github-actions-ci-github-2
 
-成品下载（`v0.3.1-preview.1`；本版相对 `v0.3.0-preview.1` 新增补丁 `0028` 修复代码页保护半生效）：
-https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.3.1-preview.1
+成品下载（`v0.3.2-preview.1`；本版在 `0028` 基础上新增 `0029` 17 项 v7.4 稳定性修复和 `0030` 内建可选 TCP ROCCET，默认仍是 BBR）：
+https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.3.2-preview.1
 
 上一版（`v0.3.0-preview.1`，首批 7.3 回移版本）：
 https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.3.0-preview.1
+
+---
+
+
+---
+
+【本版（`v0.3.2-preview.1`）新增的两块内容，说人话】
+
+1. `0029`：17 个来自新内核的稳定性补丁
+- 修的是内核角落里真实的 bug 和竞态，不是那种能让你游戏暴涨 10 帧的补丁。我不吹跑分，这类补丁的意义是日常挂着一堆后台、内存来回换页、快充大文件读写、游戏切后台再切回来时，少遇到一次莫名其妙的卡死、黑屏或者小概率数据出错。
+- 里面比较实在的几个：MGLRU 扫页表时不再拿栈上的临时副本当页表指针（防止并发拆页表读到脏指针）、脏页在回收解锁前先刷干净 TLB（防止回收写回时别的核还在往里写）、缺页加锁被信号打断时的释放锁顺序修正（防 UAF）、`MADV_COLD` 原子清 young 位（防止并发写脏位被覆盖丢数据）、`fork` 失败时 `p->mm` 清理防 UAF，以及 F2FS、blk-mq、TCP 的几处计数/越界/除零修复。
+- 这些改动全部只在 `.c` 内部改，不动任何公共头文件和导出符号，KMI 8811 个符号 CRC 完全一致，官方 GKI 模块照常加载。
+
+2. `0030`：内建了 v7.4 新出的 TCP ROCCET，但**默认依然是 BBR**
+- ROCCET 是针对 5G/蜂窝网络大缓冲（bufferbloat）设计的拥塞控制算法：按上游论文，目标是在吞吐不掉的前提下把排队延迟压下来。源码已经内建进内核（包含上游后续的参数溢出和 RTO 重传误判空闲重启两个修复）。
+- **不默认开启**：刷上这版内核，开机后 TCP 拥塞控制还是 `bbr`、队列 `fq`，和你现在用的一样，不会有任何突兀变化。
+- 想体验的话（需 root）：
+  ```
+  su -c 'sysctl -w net.ipv4.tcp_congestion_control=roccet'
+  ```
+  执行后**新建立的连接**就用 ROCCET 了；重启手机自动回到默认（配合开机脚本仍是 `bbr`）。想手动切回来就执行：
+  ```
+  su -c 'sysctl -w net.ipv4.tcp_congestion_control=bbr'
+  ```
+- 诚实提醒两点：
+  1. ROCCET 主要管 **TCP**（刷网页、下载、部分 App 长连接）；手游对局里跑的绝大多数是 **UDP**，所以对局帧率 / 低帧基本不受拥塞控制算法影响，别指望它救游戏 low 帧。
+  2. 5G 大 buffer 下降延迟的效果是上游论文场景，我自己还没在这台手机上做 ROCCET 对比 BBR 的 5G 实测，有 5G 大流量下载/测速场景的机友欢迎自测反馈。
+
+其他原有特性全部保留：memcomp + 默认 `lz4kds`（SDDC v2 去重/增量压缩）、BBR + `fq`（开机脚本自动设置）、MGLRU 开启、`0028` 修复后的代码页保护（实测压测代码页驻留从约 84.5% 提到约 96.6%）。
 
 ---
 

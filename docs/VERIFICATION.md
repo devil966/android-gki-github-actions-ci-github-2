@@ -1,6 +1,21 @@
 # 验证记录与实测数据
 
-本文汇总当前最新代码基线（补丁 `0001`–`0028`）的验证记录。所有数字均区分“官方 CI 构建”“上游提交原始数据”与“本机实测”，未测项不作保证。`v0.3.0-preview.1` 对应 `0001`–`0027`，`exp/v73-0028` 在此基础上新增 `0028`。
+本文汇总当前最新代码基线（补丁 `0001`–`0030`，对应 `v0.3.2-preview.1`）的验证记录。所有数字均区分“官方 CI 构建”“上游提交原始数据”与“本机实测”，未测项不作保证。`v0.3.0-preview.1` 对应 `0001`–`0027`，`exp/v73-0028` 在此基础上新增 `0028`。
+
+
+## 0. `v0.3.2-preview.1`（`0029` + `0030`）验证记录
+- 基线与精确对齐：以远端 `main` 官方 `0001`–`0028` 补丁在纯 ACK `14047afec` 上生成的基线树为基准，依次 `git apply --check --whitespace=error` 与 `git apply` 应用 `0029`、`0030`，干净通过，`git diff --check` 零告警。两补丁合计只修改 `.c` 内部逻辑、`net/ipv4/Kconfig`、`net/ipv4/Makefile` 以及 `mm/memcomp/tests/` 测试文件，**零生产公共头文件改动、零结构体布局变化、零 `EXPORT_SYMBOL*` 改动**。
+- 本地全量 KUnit（x86_64 QEMU，`.kunitconfig` 开启 `CONFIG_NET=y`、`CONFIG_INET=y`、`CONFIG_TCP_CONG_ADVANCED=y`、`CONFIG_TCP_CONG_ROCCET=y`）：共 **502 项**，`463 pass / 39 skip / 0 fail`。新增套件为 `memcomp_v74_stab`（4 项）与 `memcomp_roccet`（5 项），套件名均以 `memcomp` 开头，CI 的 `'memcomp*'` 过滤器会实际执行。
+- 本地 arm64 交叉编译（LLVM 19，`Image modules`）与 `Module.symvers` 核对：官方 8811 个符号 `missing=0`、`changed=0`；`zs_create_pool`/`zs_destroy_pool`/`zs_malloc`/`zs_map_object`/`zs_unmap_object`/`zs_free`/`module_layout` CRC 与官方基准完全一致；`UTS_RELEASE` 为 `6.1.157-android14-11-g14047afecd8b-ab16012876`（无末尾 `+`）。
+- 官方正式 CI（run [52517800930](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52517800930)，`mode=both`）：全部通过：build 与 kunit 均为 success（KMI 8811 个符号 `missing: 0` / `added: 0` / `changed: 0`，6 个 `zs_*` 与 `module_layout` CRC 全部 `EXPECTED_OK`；云端 KUnit 共 502 项，463 pass / 39 skip / 0 fail，含 `memcomp_roccet` 与 `memcomp_v74_stab` 两个新套件）。发布 commit `641263b2bd9c97cd4f5ce1c5528dbff97bc406e5`。
+- ROCCET 独立审计：与 v7.4 `tcp_roccet.c` 主体逻辑零差异（仅 `.cwnd_event` / `.cong_control` 两处 6.1 接口适配与 KUnit include 钩子），含 `22a5b61129a3` 与 `19764eae5794` 两个修复；`sizeof(struct roccettcp)` 经 `BUILD_BUG_ON` 验证等于 6.1 `ICSK_CA_PRIV_SIZE`（104 字节）。
+- 测试过程修正记录：初版 KUnit 测试头中一个手工构造页表的用例在 QEMU 中触发 `walk_pmd_range` 空指针异常，已删除该不安全测试写法并替换为纯逻辑与 `tlb_ubc` 保存恢复测试，最终 502 项全绿；同时修正了 ROCCET 测试中直接对 bit-field 使用 `KUNIT_EXPECT_EQ`（`typeof` 作用于位域）的编译错误，改为先赋给局部变量再断言。
+- 未验证项（如实保留）：
+  - `- **同源码本地镜像已真机刷入验收**（使用 LLVM/clang 19 本地编译的 '0029+0030' 'Image' 打包 'boot_b' 刷入，未动 'vendor_boot_b'；其源码与本次官方 CI candidate 逐补丁一致）：   - 开机正常：'sys.boot_completed=1'、'init.svc.bootanim=stopped'，'uname -r' 为 '6.1.157-android14-11-g14047afecd8b-ab16012876'。   - 模块兼容：'lsmod' 计数 '499'（原厂 GKI 模块正常加载，含 Wi-Fi 驱动 'qca_cld3_kiwi_v2'），dmesg 无 'disagrees about version' 或 'Unknown symbol'。   - 默认与回滚行为已实测：'compressor=lz4kds'、'exec_mode=page'；临时 'sysctl -w net.ipv4.tcp_congestion_control=roccet' 后两端普通 socket 均协商为 'roccet' 且双向各 256 KiB 数据收发完整；测试后已切回 'bbr'、'default_qdisc=fq'、MGLRU '0x0003'。   - 'memcomp_selftest'：'pass:3 fail:0 skip:5 error:0'（256 个 memcomp PTE 换出与 refault 数据完整性校验通过）。   - 备注：本次官方 CI 产出的 'boot_b_memcomp.img' 在发布时通过上述本地同源码镜像验证（官方 CI 二进制与本地编译器构建环境不同，未单独做官方二进制的第二次刷机验证）。`
+  - `0029` 的 17 项属于稳定性/边界修复，不承诺跑分或游戏帧率提升；其中 THP 两项在 x86_64 KUnit 配置下 `CONFIG_TRANSPARENT_HUGEPAGE=n` 未做运行时触发测试。
+  - ROCCET 的 5G/蜂窝低延迟特性来自上游论文描述，本机未做 ROCCET vs BBR 的真机吞吐/延迟对比，默认算法仍保持 `bbr`。
+
+---
 
 ## 1. 基线与配置
 - AOSP tag：`android14-6.1-2025-12_r29`，commit `14047afecd8bfcb7685edf2d88bb65bbffa31f25`，版本 `6.1.157`。
