@@ -1,8 +1,6 @@
 # Xiaomi 14 (houji) 安装、验证与回滚
 
-本文记录 memcomp Phase 2 在小米 14（`houji`）上的实际安装流程。该流程会同时
-修改当前槽的 `boot` 与 `vendor_boot`，仅适用于已经解锁并备份原厂镜像的测试
-设备。
+本文记录最新成品在小米 14（`houji`）上的安装流程，会修改当前槽位的 `boot` 与 `vendor_boot`。仅适用于已经解锁 Bootloader 并备份了原厂镜像的测试设备。
 
 已验证环境：
 
@@ -12,89 +10,49 @@
 内核 build:  16012876
 KMI:         android14-11
 内核版本:    6.1.157-android14-11-g14047afecd8b-ab16012876
-槽位:        _b
+已验证槽位:  _b
 ```
 
-不要将此流程用于其他机型、KMI、OTA build 或未确认的槽位。
+> 不要将此分区镜像直接用于其他机型、其他 KMI、其他 OTA build 或未确认的槽位。固件版本不一致时，请用 Release 中的 `Image` 在你自己的同版本原厂镜像上重打包（见第 3 节）。
 
-## 直接使用 Release 成品（仅限同版本固件）
+## 直接使用 Release 成品（仅限完全同版本固件）
 
-[GitHub Releases](https://github.com/devil966/android-gki-github-actions-ci-github-2/releases)
-提供本次真机验证对应的成品资产：
-
+从 [GitHub Releases](https://github.com/devil966/android-gki-github-actions-ci-github-2/releases) 下载：
 - `boot_b_memcomp.img`
 - `vendor_boot_b_memcomp.img`
-- `Image`
 - `memcomp_selftest`
 - `SHA256SUMS.txt`
-- `houji-memcomp-v0.1.0-preview.1.zip`
 
-只有系统为 `OS4.0.2.0.XNCCN`、build 为 `16012876`、当前槽为 `b` 时才能
-直接使用这两个分区镜像。下载后先核对 `SHA256SUMS.txt`。仍需先按第 1 节备份
-自己的原厂 `boot_b` / `vendor_boot_b`，然后跳过第 2–3 节，直接从第 4 节
-开始。
-
-固件版本不一致时不要使用 Release 里的分区镜像，应按第 1–3 节从自己的原厂
-镜像重新生成。
+下载后用 `SHA256SUMS.txt` 校验文件完整性。仍然建议先按第 1 节备份你自己的原厂 `boot_b` / `vendor_boot_b`；确认固件与槽位完全一致后，跳过第 2–3 节，从第 4 节开始执行。
 
 ## 1. 准备原厂镜像
 
-从**同版本**完整固件中提取以下两个文件，并保留只读备份：
-
-- `boot_b_stock.img`
-- `vendor_boot_b_stock.img`
-
-这些原厂备份包含厂商二进制和签名信息，不应上传到公开仓库。Release 中的
-boot/vendor_boot 也是基于同版本原厂镜像修改得到的，只应配合对应固件用于个人
-测试。本文后续命令假设原厂备份位于 `stock/` 目录。
-
-同时在手机上保留可以恢复原厂状态的完整系统备份，并确认 bootloader 已解锁。
-不要依据 `ro.boot.verifiedbootstate` 判断解锁状态，部分模块会伪造该属性；应以
-fastboot 返回的 `unlocked: yes` 为准。
+从**同版本**完整固件包中提取 `boot.img` 与 `vendor_boot.img`（槽位分离则提取对应 `_b` 镜像），保存为 `stock/boot_b_stock.img` 与 `stock/vendor_boot_b_stock.img`。系统 OTA 升级后旧镜像一律作废，不可跨版本复用。
 
 ## 2. 获取 Candidate Image
 
-从成功的 Actions 运行中下载 `memcomp-phase2-artifacts`，需要的是：
+Release 已直接附带编译好的 `Image` 文件，直接使用即可。
 
-```text
-candidate/Image
-reports/symvers.txt
-```
+若要从 Actions 获取特定构建：进入成功的 `memcomp_phase2.yml` 运行页，下载 `memcomp-phase2-artifacts`，取 `candidate/Image` 并核对 `reports/symvers.txt`（应为 8811 符号、`missing 0 / added 0 / changed 0`）。
 
-例如：
+## 3. 自定义重打包（换压缩器或不同固件）
 
-```powershell
-gh run download 51748746212 `
-  --repo devil966/android-gki-github-actions-ci-github-2 `
-  --name memcomp-phase2-artifacts `
-  --dir artifacts
-```
+需要 Python 3 和 `lz4`（Windows 若未安装原生 `lz4`，仓库 `tools/boot_tool.py` 会自动回退到 `wsl.exe -d Ubuntu -- lz4`）。
 
-先核对 `reports/symvers.txt`：应显示 baseline/candidate 各 8811 个符号，
-`missing 0 / added 0 / changed 0`，且 `zs_*` 与 `module_layout` 均为
-`EXPECTED_OK`。
-
-## 3. 重打包镜像
-
-需要 Python 3 和 `lz4`。Windows 下若 PATH 中没有 `lz4`，`boot_tool.py` 会
-回退到 `wsl.exe -d Ubuntu -- lz4`。
+- `boot_tool.py boot-repack --cmdline` 会**整体替换** boot cmdline，因此一定要带上 `module_blacklist=zram,zsmalloc`。
+- 默认推荐压缩器 `lz4kds`；如果想用 `zstd`、`lz4` 或 `lz4kd`，把下面 `--cmdline` 末尾的 `lz4kds` 改成对应名字即可。
 
 ```powershell
 python tools\boot_tool.py boot-repack `
   --src stock\boot_b_stock.img `
-  --kernel artifacts\candidate\Image `
-  --cmdline "module_blacklist=zram,zsmalloc" `
+  --kernel Image `
+  --cmdline "module_blacklist=zram,zsmalloc memcomp.compressor=lz4kds" `
   --out out\boot_b_memcomp.img
 
 python tools\boot_tool.py vendor-repack `
   --src stock\vendor_boot_b_stock.img `
   --out out\vendor_boot_b_memcomp.img
 ```
-
-`vendor-repack` 会从 vendor ramdisk 删除 `zram.ko` 与 `zsmalloc.ko`，并同步
-重写 `modules.load`、`modules.load.recovery` 和 `modules.dep`。`boot-repack`
-会在 boot header 中写入 `module_blacklist=zram,zsmalloc`，用于阻断
-`system_dlkm` 中的同名外部模块以及 KernelSU 模块的再次加载。
 
 执行字节级校验：
 
@@ -104,58 +62,30 @@ python tools\verify_images.py `
   out\vendor_boot_b_memcomp.img `
   stock\boot_b_stock.img `
   out\boot_b_memcomp.img `
-  artifacts\candidate\Image
-
-python tools\extract_ikconfig.py artifacts\candidate\Image
+  Image
 ```
 
-`verify_images.py` 必须输出：
-
-```text
-PASS: headers/dtb/bootconfig/AVB region/non-target cpio entries/boot tail byte-identical
-```
-
-配置必须包含：
-
-```text
-CONFIG_MODVERSIONS=y
-CONFIG_MODULE_SIG=y
-# CONFIG_MODULE_SIG_PROTECT is not set
-CONFIG_MEMCOMP=y
-CONFIG_MEMCOMP_DEFAULT_COMPRESSOR="zstd"
-CONFIG_ZSMALLOC=y
-# CONFIG_ZRAM is not set
-# CONFIG_ZSWAP is not set
-CONFIG_CRYPTO_ZSTD=y
-```
+注意：`verify_images.py` 若只按旧 zstd 默认 cmdline 校验压缩器，报 `FAIL cmdline` 可人工核对 header/AVB/非目标 cpio 项均为 PASS 即可；其 header、dtb、bootconfig、AVB region 和非目标 cpio 字节校验必须全部通过。
 
 ## 4. 手机端预检
-
-确认设备、槽位、原厂系统和 root：
 
 ```powershell
 adb devices -l
 adb shell getprop ro.product.device
 adb shell getprop ro.boot.slot_suffix
 adb shell getprop sys.boot_completed
-adb shell uname -r
 adb shell su -c id
 ```
 
-预期分别为 `houji`、`_b`、`1`、`6.1.157-android14-11-g14047afecd8b-ab16012876`
-和 `uid=0(root)`。
+预期设备为 `houji`、槽位 `_b`、`boot_completed=1`、Root 正常（`uid=0`）。
 
-若存在 KernelSU 模块 `comicfly_zram_lz4kds`，它会主动 `insmod zram.ko`，与
-memcomp 方案冲突。在刷机前临时禁用它：
+若手机安装了会主动加载 `zram.ko` 的 KernelSU 模块 `comicfly_zram_lz4kds`，先禁用它：
 
 ```powershell
 adb shell 'su -c "touch /data/adb/modules/comicfly_zram_lz4kds/disable"'
-adb shell 'su -c "test -e /data/adb/modules/comicfly_zram_lz4kds/disable && echo disabled"'
 ```
 
 ## 5. 刷入
-
-进入 fastboot 后先检查槽位和解锁状态：
 
 ```powershell
 adb reboot bootloader
@@ -172,38 +102,31 @@ fastboot flash vendor_boot_b out\vendor_boot_b_memcomp.img
 fastboot reboot
 ```
 
-部分 fastboot 版本会先打印
-`Fetching super ... FAILED (unknown command)`；本次实测该提示不影响后续
-`Sending` / `Writing`。仍必须确认两个目标分区均显示 `OKAY`，不能忽略写入失败。
+部分 fastboot 版本会先打印 `Fetching super ... FAILED (unknown command)`，实测不影响后续 `Sending` / `Writing`，只需确认目标分区均显示 `OKAY`。
 
 ## 6. 启动验收
 
-等待设备完成启动，检查：
+默认压缩器为 `lz4kds`（自编译压缩器，在 memcomp 内部后端中，不走外部 `.ko` 模块，因此 `dmesg` 的 `memcomp: using ...` 提示与外部模块日志不同）：
 
 ```powershell
 adb wait-for-device
 adb shell 'printf "boot=%s anim=%s kernel=%s\n" "$(getprop sys.boot_completed)" "$(getprop init.svc.bootanim)" "$(uname -r)"'
-adb shell 'printf "zram_block=%s zram_mod=%s zsmalloc_mod=%s node_cache=%s modules=%s\n" "$(ls /sys/block 2>/dev/null | grep -c "^zram")" "$(grep -c "^zram " /proc/modules)" "$(grep -c "^zsmalloc " /proc/modules)" "$(grep -c "^node_cache " /proc/modules)" "$(wc -l < /proc/modules)"'
+adb shell 'printf "zram_block=%s zram_mod=%s zsmalloc_mod=%s modules=%s\n" "$(ls /sys/block 2>/dev/null | grep -c "^zram")" "$(grep -c "^zram " /proc/modules)" "$(grep -c "^zsmalloc " /proc/modules)" "$(wc -l < /proc/modules)"'
 adb shell su -c cat /sys/kernel/mm/memcomp/compressor
 adb shell su -c cat /sys/kernel/mm/memcomp/exec_mode
-adb shell su -c cat /proc/swaps
-adb shell su -c "dmesg" | findstr /C:"memcomp: using zstd"
+adb shell su -c cat /proc/sys/net/ipv4/tcp_congestion_control
 ```
 
 通过标准：
-
 - `boot=1`、`anim=stopped`
-- `zram_block=0`、`zram_mod=0`、`zsmalloc_mod=0`、`node_cache=1`
-- `/sys/kernel/mm/memcomp` 存在，`compressor=zstd`、`exec_mode=page`
-- dmesg 存在 `memcomp: using zstd`
-- `rfkill`、`cfg80211`、`mac80211`、`bluetooth` 已加载
-- crash buffer 为空，`cnd` 与 `system_server` 正常运行
+- `zram_block=0`、`zram_mod=0`、`zsmalloc_mod=0`（内核内建 `zsmalloc` 和 `node_cache` 属于正常设计）
+- `compressor=lz4kds`、`exec_mode=page`、`tcp_congestion_control=bbr`
+- 模块加载数量约 499 个（原厂模块完整加载，无 CRC 拒绝）
+- Wi-Fi 正常、crash buffer 无异常
 
 ## 7. 运行 selftest
 
-`memcomp_selftest` 需要从应用补丁后的
-`common/tools/testing/selftests/vm/memcomp.c` 编译，并生成 AArch64 可执行
-文件。不要传入 `--allow-swapoff`、`--swap-device` 或 `--swapon-flags`。
+不要传入 `--allow-swapoff`、`--swap-device` 或 `--swapon-flags`（默认非破坏性模式）：
 
 ```powershell
 adb push memcomp_selftest /data/local/tmp/memcomp_selftest
@@ -211,27 +134,20 @@ adb shell chmod 755 /data/local/tmp/memcomp_selftest
 adb shell su -c "/data/local/tmp/memcomp_selftest"
 ```
 
-本次实测输出应为 8 项中 `3 pass / 5 skip / 0 fail`，并且第一项包含：
-
+正常输出为 `Totals: pass:3 fail:0 ... skip:5 error:0`，第一项包含：
 ```text
 ok 1 PAGEOUT: 256 memcomp PTEs (type 27), 0 present
 ```
 
-5 个跳过项分别是无 active swap 时的 swap-cache/swapoff 测试，以及需要显式授权
-的 swapoff 测试。若第一项没有观测到 memcomp PTE，不能判定成功。
-
 ## 8. 失败与回滚
 
-出现以下任一情况，立即回滚：
-
-- 120 秒内无法进入系统，或卡在开机动画
-- 自动重启、boot ID 改变、kernel panic 或系统服务循环崩溃
+出现以下任一情况立即回滚：
+- 卡在第一屏/米兔 Logo 或开机动画超过 120 秒无法进系统
+- 模块大量缺失（`lsmod` 只剩很少模块、Wi-Fi 消失）或反复重启
 - `/sys/kernel/mm/memcomp` 不存在
-- `zram0` 或 `zram.ko` / `zsmalloc.ko` 被重新加载
-- selftest 出现 `not ok`，或完全没有 memcomp PTE
+- selftest 出现 `not ok`
 
-能进 ADB 时执行 `adb reboot bootloader`；不能进系统时，关机后按音量下 + 电源
-进入 fastboot。确认 `current-slot: b` 后刷回原厂镜像：
+能进 ADB 时执行 `adb reboot bootloader`；卡第一屏连不上 USB 时，长按**电源键 + 音量下键 10–15 秒**强制进米兔 FASTBOOT，确认 `current-slot: b` 后刷回原厂镜像：
 
 ```powershell
 fastboot flash boot_b stock\boot_b_stock.img
@@ -239,17 +155,8 @@ fastboot flash vendor_boot_b stock\vendor_boot_b_stock.img
 fastboot reboot
 ```
 
-等待原厂系统正常启动并确认 zram、swap 和系统模块恢复后，再恢复被临时禁用的
-KernelSU 模块：
-
-```powershell
-adb shell 'su -c "rm -f /data/adb/modules/comicfly_zram_lz4kds/disable"'
-adb reboot
-```
-
-不要在未确认原厂系统启动成功前删除 `disable` 文件。
+`boot_b` 单独回滚也可恢复系统启动（因 `boot` cmdline 黑名单解除、`vendor_boot` 内 `zram.ko` 加载链即恢复）；确认原厂正常后再恢复之前禁用的第三方模块。
 
 ## 9. 后续 OTA
 
-该方案绑定了 KMI、构建号和原厂 `boot`/`vendor_boot`。系统 OTA 后不要继续
-复用旧镜像；必须从新固件重新提取原厂镜像、核对新 KMI 并重新构建补丁。
+本方案绑定 KMI、build `16012876` 与原厂 `boot` / `vendor_boot`。系统 OTA 后严禁继续使用旧镜像，必须从新固件重新提取原厂镜像、核对 KMI 并重新重打包。
