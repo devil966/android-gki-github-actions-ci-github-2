@@ -1,9 +1,21 @@
 # 验证记录与实测数据
 
-本文汇总当前最新代码基线（补丁 `0001`–`0030`，对应 `v0.3.2-preview.1`）的验证记录。所有数字均区分“官方 CI 构建”“上游提交原始数据”与“本机实测”，未测项不作保证。`v0.3.0-preview.1` 对应 `0001`–`0027`，`exp/v73-0028` 在此基础上新增 `0028`。
+本文汇总当前最新代码基线（补丁 `0001`–`0031`，对应 `v0.3.2-preview.2`）的验证记录。所有数字均区分“官方 CI 构建”“上游提交原始数据”与“本机实测”，未测项不作保证。`v0.3.0-preview.1` 对应 `0001`–`0027`，`exp/v73-0028` 在此基础上新增 `0028`。
 
 
-## 0. `v0.3.2-preview.1`（`0029` + `0030`）验证记录
+## 0. `v0.3.2-preview.2`（`0031`）验证记录
+
+- 本地精确基线对齐验证：在纯 ACK `14047afec` + `0001`–`0030` 的干净树上，`0031` 通过 `git apply --check --whitespace=error` 与 `git apply`，`git diff --check` 零告警；仅修改 `kernel/sched/core.c` 并新增 `mm/memcomp/tests/uclamp_test.h`，不改任何生产公共头文件、结构体布局或导出符号。
+- 本地 QEMU x86_64，`CONFIG_UCLAMP_TASK=y`：
+  - 修复版：`memcomp_uclamp` 2 项全通过（`pass:2 fail:0 skip:0`）；合法 `(100,800)` 与 `(-1,-1)` 重置成功，异常 `0xfffffffe` / `INT_MAX` / `1025` 返回 `EINVAL`。
+  - 临时换回旧逻辑红测：3 个 EXPECTATION FAILED，`memcomp_uclamp` `pass:1 fail:1`，验证测试有效性。
+  - 全量 `memcomp*`：504 项，`466 pass / 38 skip / 0 fail`。
+- 本地 arm64 交叉编译 `Image modules`：8811 官方符号 `missing=0 / changed=0`，`zs_*` 与 `module_layout` CRC 全部一致，`UTS_RELEASE` 无 `+`。
+- 官方 CI（run [`52532926154`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52532926154)，`mode=both`）：build 与 kunit 均 success；KMI 8811 符号 `missing:0 / added:0 / changed:0`，7 项 CRC 全部 `EXPECTED_OK`；云端默认配置 KUnit 504 项 `463 pass / 41 skip / 0 fail`（`memcomp_uclamp` 因 `CONFIG_UCLAMP_TASK=n` 跳过）。
+- 官方 CI 成品真机刷入验收：`boot_b` SHA-256 `4ceb86c9597dc88560b6dd748777f62e7f4f0b7f8f2845bbc69b5d51140dc7dd`，`vendor_boot_b` 保持 `d5224378...`；`boot_completed=1`、`bootanim=stopped`、`lsmod=499`（含 Wi-Fi 驱动）、`compressor=lz4kds`、`exec_mode=page`、SDDC `enabled 1`、selftest `pass:3 fail:0 skip:5 error:0`、`tcp_cc=bbr`、`qdisc=fq`、`lru_gen=0x0003`、WALT 开机脚本参数重启后保持；真机 root `sched_setattr()` 对 3 类非法值全部返回 `EINVAL`、合法值与 `-1` 重置返回 0。
+- 未验证 / 边界说明：本补丁是调度器输入校验安全修复，不提供日常流畅度、帧率或续航收益承诺；`uclamp` 默认值（`sched_util_clamp_min/max=1024`）与上游语义保持不变。
+
+## 0.1 `v0.3.2-preview.1`（`0029` + `0030`）验证记录
 - 基线与精确对齐：以远端 `main` 官方 `0001`–`0028` 补丁在纯 ACK `14047afec` 上生成的基线树为基准，依次 `git apply --check --whitespace=error` 与 `git apply` 应用 `0029`、`0030`，干净通过，`git diff --check` 零告警。两补丁合计只修改 `.c` 内部逻辑、`net/ipv4/Kconfig`、`net/ipv4/Makefile` 以及 `mm/memcomp/tests/` 测试文件，**零生产公共头文件改动、零结构体布局变化、零 `EXPORT_SYMBOL*` 改动**。
 - 本地全量 KUnit（x86_64 QEMU，`.kunitconfig` 开启 `CONFIG_NET=y`、`CONFIG_INET=y`、`CONFIG_TCP_CONG_ADVANCED=y`、`CONFIG_TCP_CONG_ROCCET=y`）：共 **502 项**，`463 pass / 39 skip / 0 fail`。新增套件为 `memcomp_v74_stab`（4 项）与 `memcomp_roccet`（5 项），套件名均以 `memcomp` 开头，CI 的 `'memcomp*'` 过滤器会实际执行。
 - 本地 arm64 交叉编译（LLVM 19，`Image modules`）与 `Module.symvers` 核对：官方 8811 个符号 `missing=0`、`changed=0`；`zs_create_pool`/`zs_destroy_pool`/`zs_malloc`/`zs_map_object`/`zs_unmap_object`/`zs_free`/`module_layout` CRC 与官方基准完全一致；`UTS_RELEASE` 为 `6.1.157-android14-11-g14047afecd8b-ab16012876`（无末尾 `+`）。

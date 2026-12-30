@@ -2,7 +2,7 @@
 
 [![Build Xiaomi 14 GKI 6.1 memcomp](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/workflows/memcomp_phase2.yml/badge.svg?branch=main)](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/workflows/memcomp_phase2.yml)
 
-把 [`nakixii/memcomp`](https://github.com/nakixii/memcomp) 的同步内存压缩换出后端移植到小米 14（`houji`）的 Android 14 GKI 6.1.157 内核，并在此之上加入内置 `LZ4KD` / `LZ4KDS`（带 SDDC v2 重复页去重与增量压缩）、默认 BBR、MGLRU 优化，以及来自 Linux 7.3 内核的三批安全性能回移补丁与 `0028` 代码页保护修正补丁、17 项 v7.4 稳定性修复（`0029`），以及内建可选的 v7.4 TCP ROCCET 拥塞控制（`0030`，默认仍为 BBR）。
+把 [`nakixii/memcomp`](https://github.com/nakixii/memcomp) 的同步内存压缩换出后端移植到小米 14（`houji`）的 Android 14 GKI 6.1.157 内核，并在此之上加入内置 `LZ4KD` / `LZ4KDS`（带 SDDC v2 重复页去重与增量压缩）、默认 BBR、MGLRU 优化，以及来自 Linux 7.3 内核的三批安全性能回移补丁与 `0028` 代码页保护修正补丁、17 项 v7.4 稳定性修复（`0029`），以及内建可选的 v7.4 TCP ROCCET 拥塞控制（`0030`，默认仍为 BBR），以及 `0031`（6.1 适配自上游 `8127ec8458df` 的 `uclamp_validate()` 溢出/越界输入校验修复）。
 
 - 基线：AOSP Common Kernel `android14-6.1-2025-12_r29`，提交 `14047afecd8bfcb7685edf2d88bb65bbffa31f25`，KMI `android14-11`，build `16012876`。
 - 内核版本字符串：`6.1.157-android14-11-g14047afecd8b-ab16012876`（与原厂一致，无末尾 `+`）。
@@ -23,7 +23,7 @@
 
 完整发布说明见 [`docs/RELEASE_NOTES.md`](docs/RELEASE_NOTES.md)。
 
-最新预览版为 `v0.3.2-preview.1`（含 `0029` 17 项 v7.4 稳定性修复与 `0030` 可选 TCP ROCCET，正式 CI 全绿）：[`v0.3.2-preview.1`](https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.3.2-preview.1)；上一版为 [`v0.3.1-preview.1`](https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.3.1-preview.1)（含 `0028` 代码页保护修正）。
+最新预览版为 `v0.3.2-preview.2`（在 `v0.3.2-preview.1` 基础上新增 `0031` uclamp 参数校验修复；正式 CI 全绿，官方成品已真机刷入验收）：[`v0.3.2-preview.2`](https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.3.2-preview.2)；上一版为 [`v0.3.2-preview.1`](https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.3.2-preview.1)（含 `0029` 17 项 v7.4 稳定性修复与 `0030` 可选 TCP ROCCET）。
 
 ## 已内置功能
 
@@ -36,7 +36,7 @@
 - 内置 `CONFIG_TCP_CONG_BBR=y` 与 `CONFIG_TCP_CONG_ROCCET=y`，**默认拥塞控制仍为 `bbr`**；`roccet` 为可选项（root 执行 `sysctl -w net.ipv4.tcp_congestion_control=roccet` 可让新连接临时使用，重启恢复默认 `bbr`）。保留 `CONFIG_NET_SCH_FQ=y`。内核编译默认 `default_qdisc` 保持原厂默认 `pfifo_fast`；仓库附带 `tools/95_memcomp_tune.sh` 开机脚本，可在开机后自动设置 `bbr`、`fq` 和 MGLRU（见安装文档第 10 节）。
 
 ### Linux 7.3 / 7.4 安全回移补丁
-`0001`–`0027` 已核对 KMI 8811 符号零差异；`0028`、`0029`、`0030` 均不改动任何生产公共头文件、结构体布局或导出符号。最新正式 CI（run [52517800930](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52517800930)，`mode=both`）结果：全部通过：build 与 kunit 均为 success（KMI 8811 个符号 `missing: 0` / `added: 0` / `changed: 0`，6 个 `zs_*` 与 `module_layout` CRC 全部 `EXPECTED_OK`；云端 KUnit 共 502 项，463 pass / 39 skip / 0 fail，含 `memcomp_roccet` 与 `memcomp_v74_stab` 两个新套件）。
+`0001`–`0027` 已核对 KMI 8811 符号零差异；`0028`、`0029`、`0030`、`0031` 均不改动任何生产公共头文件、结构体布局或导出符号。最新正式 CI（run [`52532926154`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52532926154)，`mode=both`）结果：全部通过：build 与 kunit 均为 success（KMI 8811 个符号 `missing: 0` / `added: 0` / `changed: 0`，6 个 `zs_*` 与 `module_layout` CRC 全部 `EXPECTED_OK`；云端默认配置 KUnit 共 504 项，463 pass / 41 skip / 0 fail，其中 `memcomp_uclamp` 因默认 `.kunitconfig` 未开启 `UCLAMP_TASK` 而跳过；本地开启 `UCLAMP_TASK=y` 后 466 pass / 38 skip / 0 fail，`memcomp_uclamp` 2/2 通过）。
 
 - 第一批（`0023`）：MGLRU 可执行代码页优先保护、MGLRU 不可回收页回收路径修复（`b64727d264`、`0ee06ee38a`、`f7e698e326` 等价逻辑）；zsmalloc `zs_free()` 物理页在 `pool->lock` 外归还（6.1 安全适配）。
 - 第二批（`0024`–`0026`）：
@@ -55,6 +55,8 @@
 - 第五批 / 稳定性与可选网络算法（`0029`–`0030`，包含 `0028` 在内的底座全部保留）：
   - `0029`：17 项 v7.4 稳定性/边界 bug 修复（MGLRU 页表遍历栈指针隐患、`NR_ISOLATED` 计数补齐、脏页提前 TLB flush；THP `MADV_COLD` 原子清 young 位与 `cond_resched`；fault-around 回退越界、`folio_wait_bit` 唤醒丢失、`filemap_fault` 释放锁顺序 UAF；F2FS IPU `submitted` 统计与活跃 inode `truncate_inode_pages_final`；blk-mq tags 越界、keyslot 失败未回滚 `in_flight`、超时重排漏算；`tcp_acceptable_seq` 窗口缩放参数、`tcp_cong_avoid_ai` 除零保护、XPS 旧映射清理越界；`fork` 失败路径 `p->mm` UAF 防护）。附 `memcomp_v74_stab` KUnit 套件。
   - `0030`：内建 v7.4 TCP ROCCET（含上游 `22a5b61129a3` 与 `19764eae5794` 修复），**默认仍为 `bbr`**，附 `memcomp_roccet` KUnit 套件。ROCCET 主要面向 5G/蜂窝大 buffer 降延迟，真机吞吐/延迟对比尚未实测，且对 UDP 游戏帧率无直接作用。
+- 第六批 / 调度器 uclamp 安全修复（`0031`，包含 `0001`–`0030` 底座全部保留）：
+  - `0031`：6.1 适配上游 `8127ec8458df`，修复 `uclamp_validate()` 在 32 位 `int` 运算下 `util_min + 1` 溢出并放行 `0xfffffffe` / `INT_MAX` 等非法值的问题，避免越界 uclamp 值被截断写入 11 位 `uclamp_se::value` 后与 `bucket_id` 不一致触发 `SCHED_WARN_ON`。仅改 `kernel/sched/core.c` 校验逻辑与新增 `mm/memcomp/tests/uclamp_test.h`，**不改导出符号与生产头文件布局**；附 `memcomp_uclamp` KUnit 套件，并在真机以 root 调用 `sched_setattr()` 实测异常值均返回 `EINVAL`。
 
 ### 关键配置取舍
 - 保留 `CONFIG_MODULE_SIG=y` 与 `CONFIG_MODVERSIONS=y`，但必须关闭 `CONFIG_MODULE_SIG_PROTECT`：自编译内核无法匹配原厂 `system_dlkm` 模块的签名密钥，开启 `MODULE_SIG_PROTECT` 会导致 `rfkill.ko` 等原厂模块拒绝加载并卡死在开机阶段。
@@ -65,7 +67,7 @@
 
 ```text
 .github/workflows/memcomp_phase2.yml   CI：baseline/candidate、KUnit、KMI/CRC 校验
-memcomp-patches/                      按文件名排序应用的 0001–0030（共 30 个补丁）ACK 6.1 移植
+memcomp-patches/                      按文件名排序应用的 0001–0031（共 31 个补丁）ACK 6.1 移植
 memcomp-ci/scripts/                   打补丁、规范化配置、收集产物、KMI/CRC 比对
 tools/                                boot/vendor_boot 重打包、镜像校验、IKCONFIG 提取、95_memcomp_tune.sh 开机脚本
 docs/                                 安装、验证、发布记录与酷安文案
