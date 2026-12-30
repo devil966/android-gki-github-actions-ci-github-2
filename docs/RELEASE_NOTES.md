@@ -1,3 +1,71 @@
+# v0.3.2-preview.2 — Xiaomi 14 memcomp + LZ4KDS + uclamp 参数校验溢出修复（`0031`）
+
+发布日期：2026-12-30  
+CI 验证提交：`153d0ad975279dd26118bfdad2995f945ee48f21`（分支 `exp/uclamp-0031`，已合并至 `main`）  
+官方正式 CI（`mode=both`）：[`52532926154`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52532926154) — KMI 与 KUnit 验证结果：`全部通过：build 与 kunit 均为 success（KMI 8811 个符号 missing: 0 / added: 0 / changed: 0，6 个 zs_* 与 module_layout CRC 全部 EXPECTED_OK；云端默认配置 KUnit 共 504 项：463 pass / 41 skip / 0 fail，其中 memcomp_uclamp 因 CI 默认 .kunitconfig 未开启 UCLAMP_TASK 而跳过；本地开启 UCLAMP_TASK=y 后为 466 pass / 38 skip / 0 fail，memcomp_uclamp 2/2 通过）`
+
+本版在 `v0.3.2-preview.1`（`0001`–`0030`）基础上仅新增 `0031` 调度器 `uclamp_validate()` 安全修复。内核底座仍为 `6.1.157-android14-11-g14047afecd8b-ab16012876`（与原厂完全一致、无末尾 `+`）；默认压缩器仍为 `lz4kds`（SDDC v2），**默认 TCP 拥塞控制仍为 `bbr`**，MGLRU 默认开启。此版本不改变任何默认性能/功耗配置，**不是性能提升补丁**，不承诺游戏帧率或跑分变化。
+
+## 适用范围
+
+```text
+设备:        Xiaomi 14 / houji
+系统:        Android 14 / HyperOS OS4.0.2.0.XNCCN
+内核 build:  16012876
+KMI:         android14-11
+内核版本:    6.1.157-android14-11-g14047afecd8b-ab16012876
+已验证槽位:  _b
+```
+
+## Release 资产
+
+| 文件 | 大小（bytes） | SHA-256 |
+| --- | ---: | --- |
+| `boot_b_memcomp.img` | 100663296 | `4ceb86c9597dc88560b6dd748777f62e7f4f0b7f8f2845bbc69b5d51140dc7dd` |
+| `vendor_boot_b_memcomp.img` | 100663296 | `d5224378337a88f5c96ebce70da7a18668b3a0ebdc7691ab724d44ab95cb57c1` |
+| `Image` | 35314176 | `edb34e05d613dfa1aabe9960c7b8062370f9b8fbaea1b7c14383ee9d333b4a07` |
+| `memcomp_selftest` | 781544 | `d1ac5b85c37addae4a70d8229b1c03594c3f0e18e9943e17b2fc3a813d6eaaa3` |
+| `SHA256SUMS.txt` | 336 | `bf933323765496dbeefcf0b897ee32359eac7a4d1a4a86cc6b3c7a435f65e7ce` |
+| `houji-memcomp-v0.3.2-preview.2.zip` | 64482513 | `39015df8169560c326537906c598e7814c128ef724684c7148a7daad55295891` |
+
+## 本版本新增内容
+
+### `0031`：修复 `uclamp_validate()` 整数溢出与非法范围绕过
+
+- 6.1 中 `uclamp_validate()` 位于 `kernel/sched/core.c`，`util_min` / `util_max` 局部变量为 `int`，而 `SCHED_CAPACITY_SCALE` 为 `long`。原判断 `util_min + 1 > SCHED_CAPACITY_SCALE + 1` 的 `+ 1` 先在 32 位有符号 `int` 里计算：
+  - 传入 `INT_MAX` / `INT_MAX - 1`（或 min/max 成对传入）时，`+1` 溢出为负数，绕过范围检查；
+  - 传入 `0xfffffffe`（作为 `int` 是 `-2`）等负数时也会同时绕过 `min > max` 与范围检查。
+- 被放行的非法值随后在 `uclamp_se_set()` 中写入 11 位 `uclamp_se::value` 位域，而 `uclamp_bucket_id()` 仍按原始大值计算，造成 `value` 与 `bucket_id` 不一致，可能触发 `uclamp_rq_dec_id()` 的 `SCHED_WARN_ON()` 并破坏调度器状态不变量。
+- 修复方式（适配 6.1，保留 `-1` 重置语义）：显式拒绝 `util_min` / `util_max` 超出 `[-1, SCHED_CAPACITY_SCALE]` 的输入，合法 `-1` 重置与 `[0, 1024]` 边界保持不变。改动仅在 `kernel/sched/core.c` 与新增的 `mm/memcomp/tests/uclamp_test.h`，不修改任何导出符号或公共结构体布局。
+
+## 验证结果
+
+### 本地红/绿对照测试（QEMU x86_64，`CONFIG_UCLAMP_TASK=y`）
+- **修复版（绿测）**：`memcomp_uclamp` 2 项全通过（`pass: 2 fail: 0 skip: 0`）；合法 `(100, 800)` 与 `-1/-1` 重置均返回成功，非法 `0xfffffffe`、`INT_MAX`、`1025` 均返回 `EINVAL`。
+- **临时换回旧代码（红测）**：测试在 3 个用例点报 `EXPECTATION FAILED`（`0xfffffffe`、`0xffffff00`、成对 `INT_MAX` 被旧逻辑错误放行），`memcomp_uclamp` 结果为 `pass: 1 fail: 1`，证明测试确实能抓住原漏洞。
+- **本地全量 KUnit（开启 `UCLAMP_TASK=y`）**：共 504 项，`466 pass / 38 skip / 0 fail`，无回归。
+
+### 本地 arm64 交叉编译与 KMI
+- arm64 交叉编译 `Image modules` 通过；对照官方 `Module.symvers`：8811 个导出符号 `missing=0`、`changed=0`；`zs_*` 与 `module_layout` CRC 全部一致；`UTS_RELEASE` 无 `+` 后缀。
+- `0031` 在干净 ACK `14047afec` + `0001`–`0030` 上依次 `git apply --check --whitespace=error` 与 `git apply` 通过，`git diff --check` 零告警。
+
+### 官方 CI 与真机验收
+- 官方 CI（run [`52532926154`](https://github.com/devil966/android-gki-github-actions-ci-github-2/actions/runs/52532926154)）：`build` / `kunit` 均为 success；KMI 8811 符号 `missing: 0` / `added: 0` / `changed: 0`，6 个 `zs_*` 与 `module_layout` 全部 `EXPECTED_OK`。
+- 云端 KUnit（默认配置）：504 项 `463 pass / 41 skip / 0 fail`（`memcomp_uclamp` 因默认未开 `UCLAMP_TASK` 跳过；本地开启后 2/2 通过）。
+- **官方 CI 成品已真机刷入验证**（`boot_b` 分区 SHA-256 `4ceb86c9597dc88560b6dd748777f62e7f4f0b7f8f2845bbc69b5d51140dc7dd`，`vendor_boot_b` 保持已裁剪版 `d5224378...` 未动）：
+  - 开机正常：`sys.boot_completed=1`、`init.svc.bootanim=stopped`、`uname -r` 为 `6.1.157-android14-11-g14047afecd8b-ab16012876`；
+  - 模块兼容：`lsmod` 共 499 个，Wi-Fi `qca_cld3_kiwi_v2`、`rfkill`、`sched_walt` 正常加载；dmesg 无 `Unknown symbol` / `disagrees about version` / `exports protected symbol`（`zsmalloc.ko` 的 `Operation not permitted` 为 `module_blacklist=zsmalloc` 预期行为）；
+  - memcomp 正常：`compressor=lz4kds`、`exec_mode=page`、SDDC `enabled 1`，`memcomp_selftest` 输出 `pass:3 fail:0 skip:5 error:0`；
+  - 网络/回收/WALT 开机脚本：`tcp_congestion_control=bbr`、`default_qdisc=fq`、`lru_gen=0x0003`，重启后 WALT `down_rate_limit_us` 仍为 policy0=20000 / policy2=15000 / policy5=15000 / policy7=10000；
+  - 真机 `uclamp` 实测（root）：合法 `(100,800)` 与 `(-1,-1)` 重置返回 0；异常 `util_min=0xfffffffe`、`min=max=INT_MAX`、`1025` 全返回 `EINVAL`（`fails=0`）。
+
+## 升级与回滚
+- 与 `v0.3.2-preview.1` 使用相同的 `vendor_boot_b_memcomp.img`（SHA-256 未变），已有用户**只需刷 `boot_b_memcomp.img`**，无需重刷 `vendor_boot`。
+- 想回退到上一版：刷回 `v0.3.2-preview.1` 的 `boot_b_memcomp.img`（`4908b028...`）即可；本次没有修改任何分区版式或 AVB footer 结构。
+- 原厂 `boot_b` 备份请自行保留；跨 OTA / 跨机型不要直接套用成品镜像。
+
+---
+
 # v0.3.2-preview.1 — Xiaomi 14 memcomp + LZ4KDS + v7.4 稳定性修复批（`0029`）与可选 TCP ROCCET（`0030`）
 
 发布日期：2026-12-29  

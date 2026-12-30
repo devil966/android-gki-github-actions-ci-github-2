@@ -1,6 +1,6 @@
-# 酷安发布文案（v0.3.2-preview.1 最新版）
+# 酷安发布文案（v0.3.2-preview.2 最新版）
 
-> 发布前检查：GitHub 仓库 `devil966/android-gki-github-actions-ci-github-2` 与 Release `v0.3.2-preview.1` 发布后确认公开可访问，（本脚本发布前已核对公开访问）并确认旧版 `v0.3.0-preview.1` 页面保留。
+> 发布前检查：GitHub 仓库 `devil966/android-gki-github-actions-ci-github-2` 与 Release `v0.3.2-preview.2` 发布后确认公开可访问，（本脚本发布前已核对公开访问）并确认旧版 `v0.3.0-preview.1` 页面保留。
 > 本文所有性能/压缩数据均区分“本机实测”与“合成微基准”，没有长期续航对照的数据不吹百分比。配图建议用手机终端跑 `su -c cat /sys/kernel/mm/memcomp/sddc` 和 `memcomp_selftest` 的实拍截图（注意遮住序列号等隐私信息）。
 
 ---
@@ -9,7 +9,7 @@
 
 1. 【小米14】把 Linux 6.12 memcomp 塞进 HyperOS：内置 LZ4KDS 去重 + 7.3 内核优化，无 zram 也能压内存
 2. 小米14 自编译内核分享：去 zram 换 memcomp（LZ4KDS/SDDC），附 BBR、三批 7.3 回移与 MGLRU 修正补丁
-3. 让 16G 内存更会省：小米 14 memcomp 内核 v0.3.2-preview.1 预览版，支持 LZ4KDS 去重与 7.3 内存回收优化
+3. 让 16G 内存更会省：小米 14 memcomp 内核 v0.3.2-preview.2 预览版，支持 LZ4KDS 去重与 7.3 内存回收优化
 
 ## 正文（直接复制发布）
 
@@ -21,8 +21,8 @@
 项目仓库（源码补丁、CI、打包工具、文档全公开）：
 https://github.com/devil966/android-gki-github-actions-ci-github-2
 
-成品下载（`v0.3.2-preview.1`；本版在 `0028` 基础上新增 `0029` 17 项 v7.4 稳定性修复和 `0030` 内建可选 TCP ROCCET，默认仍是 BBR）：
-https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.3.2-preview.1
+成品下载（`v0.3.2-preview.2`；在 `v0.3.2-preview.1` 基础上新增 `0031` uclamp 参数校验溢出修复，其余功能、默认压缩器与 BBR 保持不变）：
+https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.3.2-preview.2
 
 上一版（`v0.3.0-preview.1`，首批 7.3 回移版本）：
 https://github.com/devil966/android-gki-github-actions-ci-github-2/releases/tag/v0.3.0-preview.1
