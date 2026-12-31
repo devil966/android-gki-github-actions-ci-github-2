@@ -20,6 +20,14 @@ on:
           - both
           - baseline
           - candidate
+      variant:
+        description: "Build variant (diagnostic enables proactive controller + debug stats)"
+        required: true
+        default: "production"
+        type: choice
+        options:
+          - production
+          - diagnostic
 
 permissions:
   contents: read
@@ -42,6 +50,7 @@ jobs:
       AOSP_BUILD_ID: "16012876"
       EXPECTED_KERNEL_VERSION: "6.1.157"
       EXPECTED_KERNEL_RELEASE: "6.1.157-android14-11-g14047afecd8b-ab16012876"
+      MEMCOMP_VARIANT: ${{ inputs.variant || 'production' }}
 
     steps:
       - name: Prepare runner disk and swap
@@ -184,6 +193,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$ARTIFACT_DIR/reports"
+          printf 'variant=%s\n' "$MEMCOMP_VARIANT" > "$ARTIFACT_DIR/reports/memcomp-variant.txt"
           cp -f "$AOSP_DIR/common/.config" "$ARTIFACT_DIR/reports/candidate-or-current.config" 2>/dev/null || true
           git -C "$AOSP_DIR/common" status --short > "$ARTIFACT_DIR/reports/git-status.txt" 2>/dev/null || true
           find "$GITHUB_WORKSPACE/out" -maxdepth 4 -type f -printf '%p\t%s\n' \
@@ -204,6 +214,7 @@ jobs:
     env:
       AOSP_DIR: ${{ github.workspace }}
       PATCH_DIR: ${{ github.workspace }}/memcomp-patches
+      MEMCOMP_VARIANT: ${{ inputs.variant || 'production' }}
 
     steps:
       - name: Checkout
@@ -248,12 +259,17 @@ jobs:
         run: |
           set -euo pipefail
           cd "$AOSP_DIR/common"
+          kunit_args=(
+            --arch=x86_64
+            --kunitconfig=mm/memcomp/tests/.kunitconfig
+            --build_dir="$AOSP_DIR/out/kunit-x86_64"
+            --jobs="$(nproc)"
+          )
+          if [[ "$MEMCOMP_VARIANT" == diagnostic ]]; then
+            kunit_args+=(--kconfig_add=CONFIG_MEMCOMP_DEBUG_STATS=y)
+          fi
           python3 tools/testing/kunit/kunit.py run \
-            --arch=x86_64 \
-            --kunitconfig=mm/memcomp/tests/.kunitconfig \
-            --build_dir="$AOSP_DIR/out/kunit-x86_64" \
-            --jobs="$(nproc)" \
-            'memcomp*' 2>&1 | tee "$AOSP_DIR/kunit-x86_64.log"
+            "${kunit_args[@]}" 'memcomp*' 2>&1 | tee "$AOSP_DIR/kunit-x86_64.log"
 
       - name: Collect KUnit results
         if: always()

@@ -4,6 +4,15 @@ set -euo pipefail
 COMMON="${AOSP_DIR:?AOSP_DIR is required}/common"
 OUT_DIR="${AOSP_DIR:?AOSP_DIR is required}/out"
 CLANG_ROOT="$AOSP_DIR/prebuilts/clang/host/linux-x86"
+MEMCOMP_VARIANT="${MEMCOMP_VARIANT:-production}"
+
+case "$MEMCOMP_VARIANT" in
+    production|diagnostic) ;;
+    *)
+        echo "unsupported MEMCOMP_VARIANT: $MEMCOMP_VARIANT" >&2
+        exit 1
+        ;;
+esac
 
 clang_bin="$CLANG_ROOT/clang-r487747c/bin"
 if [[ ! -x "$clang_bin/clang" ]]; then
@@ -37,6 +46,13 @@ for symbol in TCP_CONG_ADVANCED TCP_CONG_BBR TCP_CONG_ROCCET TCP_CONG_CUBIC NET_
 done
 for symbol in DEFAULT_CUBIC TCP_CONG_BIC TCP_CONG_WESTWOOD TCP_CONG_HTCP; do
     "$COMMON/scripts/config" --file "$tmp_dir/.config" --disable "$symbol"
+done
+for symbol in MEMCOMP_DEBUG_STATS MEMCOMP_PROACTIVE_CONTROLLER; do
+    if [[ "$MEMCOMP_VARIANT" == diagnostic ]]; then
+        "$COMMON/scripts/config" --file "$tmp_dir/.config" --enable "$symbol"
+    else
+        "$COMMON/scripts/config" --file "$tmp_dir/.config" --disable "$symbol"
+    fi
 done
 "$COMMON/scripts/config" --file "$tmp_dir/.config" --set-str DEFAULT_TCP_CONG bbr
 make -C "$COMMON" O="$tmp_dir" ARCH=arm64 LLVM=1 olddefconfig >/dev/null
@@ -72,9 +88,18 @@ grep -Fqx '# CONFIG_ZSWAP is not set' "$config" || {
     echo "ZSWAP is still enabled" >&2
     exit 1
 }
-for line in 'CONFIG_MEMCOMP_KUNIT_TEST' 'CONFIG_MEMCOMP_DEBUG_STATS' 'CONFIG_MEMCOMP_PROACTIVE_CONTROLLER'; do
-    if grep -Fqx "$line=y" "$config"; then
-        echo "production config unexpectedly enables $line" >&2
+if grep -Fqx 'CONFIG_MEMCOMP_KUNIT_TEST=y' "$config"; then
+    echo "production config unexpectedly enables CONFIG_MEMCOMP_KUNIT_TEST" >&2
+    exit 1
+fi
+for symbol in MEMCOMP_DEBUG_STATS MEMCOMP_PROACTIVE_CONTROLLER; do
+    if [[ "$MEMCOMP_VARIANT" == diagnostic ]]; then
+        grep -Fqx "CONFIG_${symbol}=y" "$config" || {
+            echo "diagnostic config dropped CONFIG_${symbol}=y" >&2
+            exit 1
+        }
+    elif grep -Fqx "CONFIG_${symbol}=y" "$config"; then
+        echo "production config unexpectedly enables CONFIG_${symbol}" >&2
         exit 1
     fi
 done
@@ -97,6 +122,17 @@ grep -Fqx 'CONFIG_TCP_CONG_ROCCET=y' "$COMMON/arch/arm64/configs/gki_defconfig" 
     echo "savedefconfig dropped CONFIG_TCP_CONG_ROCCET=y" >&2
     exit 1
 }
+for symbol in MEMCOMP_DEBUG_STATS MEMCOMP_PROACTIVE_CONTROLLER; do
+    if [[ "$MEMCOMP_VARIANT" == diagnostic ]]; then
+        grep -Fqx "CONFIG_${symbol}=y" "$COMMON/arch/arm64/configs/gki_defconfig" || {
+            echo "savedefconfig dropped CONFIG_${symbol}=y" >&2
+            exit 1
+        }
+    elif grep -Fqx "CONFIG_${symbol}=y" "$COMMON/arch/arm64/configs/gki_defconfig"; then
+        echo "savedefconfig kept CONFIG_${symbol}=y in production" >&2
+        exit 1
+    fi
+done
 if grep -Eq '^CONFIG_ZRAM=|^CONFIG_ZSWAP=' "$COMMON/arch/arm64/configs/gki_defconfig"; then
     echo "savedefconfig left ZRAM or ZSWAP enabled" >&2
     exit 1
@@ -110,4 +146,4 @@ if grep -Fqx 'CONFIG_MODULE_SIG_PROTECT=y' "$COMMON/arch/arm64/configs/gki_defco
     exit 1
 fi
 
-echo "Canonical memcomp gki_defconfig generated."
+echo "Canonical memcomp gki_defconfig generated (variant=${MEMCOMP_VARIANT})."

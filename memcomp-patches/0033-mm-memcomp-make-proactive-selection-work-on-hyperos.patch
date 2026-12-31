@@ -1,0 +1,377 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 31 Dec 2026 09:45:00 +0800
+Subject: [PATCH] mm: memcomp: make proactive selection work on Android v1 memcg
+
+HyperOS keeps the memory controller on the legacy hierarchy under
+/dev/memcg, with application groups at mimd/uid_* and apps/uid_*.  The
+prototype proactive controller required a cgroup v2 default hierarchy and
+only accepted apps/uid_*, so automatic selection always returned no
+candidate on this device.
+
+Accept both apps and mimd parents, remove the v2-only gate, and expose
+selection rejection counters so an inactive controller can be diagnosed
+without guessing.  Explicit target_pid tests now disable the controller
+when the target exits or changes memcg, instead of silently falling back
+to automatic selection of another application.  Canonicalize the input to
+TGID and match the group leader's start_boottime so PID reuse cannot keep
+an exited target armed.
+
+Add the controller to the default KUnit configuration and cover the
+Android hierarchy name parser.
+
+Signed-off-by: Codex <codex@localhost>
+---
+diff --git a/mm/memcomp.c b/mm/memcomp.c
+index 29ab256..7dc9674 100644
+--- a/mm/memcomp.c
++++ b/mm/memcomp.c
+@@ -5675,9 +5675,11 @@ struct memcomp_proactive {
+ 	bool armed;
+ 	bool force;
+ 	bool psi_active;
++	bool target_only;
+ 	enum memcomp_pc_state state;
+ 	enum memcomp_pc_owner owner;
+ 	struct mem_cgroup *target;
++	u64 target_start;
+ 	int target_pid;
+ 	unsigned long window_start;
+ 	unsigned long next_action;
+@@ -5701,6 +5703,15 @@ static atomic64_t memcomp_pc_skipped_cooldown = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_pc_work_runs = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_pc_selection_attempts = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_pc_scan_truncated = ATOMIC64_INIT(0);
++static atomic64_t memcomp_pc_selection_uid_groups = ATOMIC64_INIT(0);
++static atomic64_t memcomp_pc_selection_small = ATOMIC64_INIT(0);
++static atomic64_t memcomp_pc_selection_not_cold = ATOMIC64_INIT(0);
++static atomic64_t memcomp_pc_selection_lower_cold = ATOMIC64_INIT(0);
++static atomic64_t memcomp_pc_selection_foreground = ATOMIC64_INIT(0);
++static atomic64_t memcomp_pc_selection_tryget_failed = ATOMIC64_INIT(0);
++static atomic64_t memcomp_pc_selection_chosen = ATOMIC64_INIT(0);
++static atomic64_t memcomp_pc_selection_none = ATOMIC64_INIT(0);
++static atomic64_t memcomp_pc_pressure_rejected = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_pc_worker_ns = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_pc_psi_cpu = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_pc_psi_mem_full = ATOMIC64_INIT(0);
+@@ -5787,22 +5798,35 @@ static bool memcomp_pc_below_low(void)
+ 	return (u64)available * 100 < (u64)total * MEMCOMP_PC_LOW_PCT;
+ }
+ 
++static bool memcomp_pc_uid_group_name(const char *parent_name,
++				      const char *group_name)
++{
++	unsigned int uid;
++
++	if (strcmp(parent_name, "apps") && strcmp(parent_name, "mimd"))
++		return false;
++	if (strncmp(group_name, "uid_", 4) ||
++	    kstrtouint(group_name + 4, 10, &uid) || uid < 10000)
++		return false;
++	return true;
++}
++
+ static bool memcomp_pc_uid_group(struct mem_cgroup *memcg)
+ {
+ 	struct cgroup *group = memcg->css.cgroup;
+ 	struct cgroup *parent = cgroup_parent(group);
+-	char name[32];
+-	unsigned int uid;
++	char parent_name[32], group_name[32];
+ 
+ 	if (!parent || !cgroup_parent(parent) ||
+ 	    cgroup_parent(cgroup_parent(parent)))
+ 		return false;
+-	if (cgroup_name(parent, name, sizeof(name)) != 4 || strcmp(name, "apps"))
++	if (cgroup_name(parent, parent_name, sizeof(parent_name)) >=
++	    sizeof(parent_name))
+ 		return false;
+-	if (cgroup_name(group, name, sizeof(name)) >= sizeof(name) ||
+-	    strncmp(name, "uid_", 4) || kstrtouint(name + 4, 10, &uid))
++	if (cgroup_name(group, group_name, sizeof(group_name)) >=
++	    sizeof(group_name))
+ 		return false;
+-	return uid >= 10000;
++	return memcomp_pc_uid_group_name(parent_name, group_name);
+ }
+ 
+ static bool memcomp_pc_background(struct mem_cgroup *root)
+@@ -5836,6 +5860,35 @@ reject:
+ 	return false;
+ }
+ 
++static bool memcomp_pc_target_alive(void)
++{
++	struct task_struct *task;
++	struct mm_struct *mm;
++	struct mem_cgroup *memcg;
++	bool alive = false;
++
++	if (!memcomp_pc.target_pid)
++		return true;
++	task = find_get_task_by_vpid(memcomp_pc.target_pid);
++	if (!task)
++		return false;
++	if (task->group_leader->start_boottime != memcomp_pc.target_start) {
++		put_task_struct(task);
++		return false;
++	}
++	mm = get_task_mm(task);
++	put_task_struct(task);
++	if (!mm)
++		return false;
++	memcg = get_mem_cgroup_from_mm(mm);
++	mmput(mm);
++	if (memcg) {
++		alive = memcg == memcomp_pc.target;
++		mem_cgroup_put(memcg);
++	}
++	return alive;
++}
++
+ static struct mem_cgroup *memcomp_pc_select(void)
+ {
+ 	struct mem_cgroup *memcg = NULL, *best = NULL;
+@@ -5843,8 +5896,6 @@ static struct mem_cgroup *memcomp_pc_select(void)
+ 	unsigned long best_cold = 0;
+ 
+ 	atomic64_inc(&memcomp_pc_selection_attempts);
+-	if (!cgroup_subsys_on_dfl(memory_cgrp_subsys))
+-		return NULL;
+ 	mem_cgroup_flush_stats_ratelimited();
+ 	while ((memcg = mem_cgroup_iter(NULL, memcg, NULL))) {
+ 		unsigned long cold, anon;
+@@ -5856,17 +5907,38 @@ static struct mem_cgroup *memcomp_pc_select(void)
+ 			mem_cgroup_iter_break(NULL, memcg);
+ 			break;
+ 		}
++		atomic64_inc(&memcomp_pc_selection_uid_groups);
+ 		anon = memcg_page_state(memcg, NR_ANON_MAPPED);
+ 		cold = memcg_page_state(memcg, NR_INACTIVE_ANON);
+-		if (anon < MEMCOMP_PC_MIN_ANON || cold < anon / 2 ||
+-		    cold <= best_cold || !memcomp_pc_background(memcg) ||
+-		    !mem_cgroup_tryget(memcg))
++		if (anon < MEMCOMP_PC_MIN_ANON) {
++			atomic64_inc(&memcomp_pc_selection_small);
++			continue;
++		}
++		if (cold < anon / 2) {
++			atomic64_inc(&memcomp_pc_selection_not_cold);
+ 			continue;
++		}
++		if (cold <= best_cold) {
++			atomic64_inc(&memcomp_pc_selection_lower_cold);
++			continue;
++		}
++		if (!memcomp_pc_background(memcg)) {
++			atomic64_inc(&memcomp_pc_selection_foreground);
++			continue;
++		}
++		if (!mem_cgroup_tryget(memcg)) {
++			atomic64_inc(&memcomp_pc_selection_tryget_failed);
++			continue;
++		}
+ 		if (best)
+ 			mem_cgroup_put(best);
+ 		best = memcg;
+ 		best_cold = cold;
+ 	}
++	if (best)
++		atomic64_inc(&memcomp_pc_selection_chosen);
++	else
++		atomic64_inc(&memcomp_pc_selection_none);
+ 	return best;
+ }
+ 
+@@ -5891,12 +5963,17 @@ static void memcomp_proactive_work(struct work_struct *work)
+ 			MEMCOMP_PC_SLEEPING : MEMCOMP_PC_DISABLED;
+ 		goto out;
+ 	}
+-	if (!automatic && !mem_cgroup_online(memcomp_pc.target)) {
++	if (!automatic && (!mem_cgroup_online(memcomp_pc.target) ||
++			   (memcomp_pc.target_only &&
++			    !memcomp_pc_target_alive()))) {
+ 		drop = memcomp_pc.target;
+ 		memcomp_pc.target = NULL;
+ 		memcomp_pc.target_pid = 0;
+-		memcomp_pc.armed = true;
+-		memcomp_pc.state = MEMCOMP_PC_SLEEPING;
++		memcomp_pc.target_start = 0;
++		memcomp_pc.target_only = false;
++		memcomp_pc.enabled = false;
++		memcomp_pc.armed = false;
++		memcomp_pc.state = MEMCOMP_PC_DISABLED;
+ 		goto out;
+ 	}
+ 	if (!memcomp_pc.force) {
+@@ -5920,6 +5997,7 @@ static void memcomp_proactive_work(struct work_struct *work)
+ 			goto out;
+ 		}
+ 		if (!memcomp_pc_pressure_allowed(below_low, available_pct)) {
++			atomic64_inc(&memcomp_pc_pressure_rejected);
+ 			memcomp_pc.state = MEMCOMP_PC_SLEEPING;
+ 			goto out;
+ 		}
+@@ -5976,8 +6054,11 @@ static void memcomp_proactive_work(struct work_struct *work)
+ 		drop = memcomp_pc.target;
+ 		memcomp_pc.target = NULL;
+ 		memcomp_pc.target_pid = 0;
+-		memcomp_pc.armed = true;
+-		memcomp_pc.state = MEMCOMP_PC_SLEEPING;
++		memcomp_pc.target_start = 0;
++		memcomp_pc.target_only = false;
++		memcomp_pc.enabled = false;
++		memcomp_pc.armed = false;
++		memcomp_pc.state = MEMCOMP_PC_DISABLED;
+ 		goto out;
+ 	}
+ 
+@@ -6158,6 +6239,7 @@ static ssize_t proactive_target_pid_store(struct kobject *kobj,
+ 	struct task_struct *task;
+ 	struct mm_struct *mm;
+ 	int pid;
++	u64 target_start = 0;
+ 
+ 	if (kstrtoint(buf, 0, &pid))
+ 		return -EINVAL;
+@@ -6166,9 +6248,13 @@ static ssize_t proactive_target_pid_store(struct kobject *kobj,
+ 		if (!task)
+ 			return -ESRCH;
+ 		mm = get_task_mm(task);
+-		put_task_struct(task);
+-		if (!mm)
++		if (!mm) {
++			put_task_struct(task);
+ 			return -EINVAL;
++		}
++		target_start = task->group_leader->start_boottime;
++		pid = task->tgid;
++		put_task_struct(task);
+ 		memcg = get_mem_cgroup_from_mm(mm);
+ 		mmput(mm);
+ 		if (!memcg)
+@@ -6188,6 +6274,8 @@ static ssize_t proactive_target_pid_store(struct kobject *kobj,
+ 	old = memcomp_pc.target;
+ 	memcomp_pc.target = memcg;
+ 	memcomp_pc.target_pid = pid;
++	memcomp_pc.target_start = target_start;
++	memcomp_pc.target_only = pid != 0;
+ 	memcomp_pc.force = false;
+ 	memcomp_pc.next_action = 0;
+ 	memcomp_pc.pressure_until = 0;
+@@ -6236,11 +6324,13 @@ static ssize_t proactive_stats_show(struct kobject *kobj,
+ 				    struct kobj_attribute *attr, char *buf)
+ {
+ 	unsigned int actions;
++	unsigned int target_only;
+ 	u64 requested_pages;
+ 	u64 reclaimed_pages;
+ 
+ 	mutex_lock(&memcomp_pc_lock);
+ 	actions = memcomp_pc.window_actions;
++	target_only = memcomp_pc.target_only;
+ 	requested_pages = memcomp_pc.window_requested_pages;
+ 	reclaimed_pages = memcomp_pc.window_reclaimed_pages;
+ 	mutex_unlock(&memcomp_pc_lock);
+@@ -6256,6 +6346,16 @@ static ssize_t proactive_stats_show(struct kobject *kobj,
+ 		"work_runs %llu\n"
+ 		"selection_attempts %llu\n"
+ 		"scan_truncated %llu\n"
++		"selection_uid_groups %llu\n"
++		"selection_small %llu\n"
++		"selection_not_cold %llu\n"
++		"selection_lower_cold %llu\n"
++		"selection_foreground %llu\n"
++		"selection_tryget_failed %llu\n"
++		"selection_chosen %llu\n"
++		"selection_none %llu\n"
++		"pressure_rejected %llu\n"
++		"target_only %u\n"
+ 		"worker_cpu_ns %llu\n"
+ 		"psi_cpu_some10 %llu\n"
+ 		"psi_mem_full10 %llu\n"
+@@ -6273,6 +6373,16 @@ static ssize_t proactive_stats_show(struct kobject *kobj,
+ 		(u64)atomic64_read(&memcomp_pc_work_runs),
+ 		(u64)atomic64_read(&memcomp_pc_selection_attempts),
+ 		(u64)atomic64_read(&memcomp_pc_scan_truncated),
++		(u64)atomic64_read(&memcomp_pc_selection_uid_groups),
++		(u64)atomic64_read(&memcomp_pc_selection_small),
++		(u64)atomic64_read(&memcomp_pc_selection_not_cold),
++		(u64)atomic64_read(&memcomp_pc_selection_lower_cold),
++		(u64)atomic64_read(&memcomp_pc_selection_foreground),
++		(u64)atomic64_read(&memcomp_pc_selection_tryget_failed),
++		(u64)atomic64_read(&memcomp_pc_selection_chosen),
++		(u64)atomic64_read(&memcomp_pc_selection_none),
++		(u64)atomic64_read(&memcomp_pc_pressure_rejected),
++		target_only,
+ 		(u64)atomic64_read(&memcomp_pc_worker_ns),
+ 		(u64)atomic64_read(&memcomp_pc_psi_cpu),
+ 		(u64)atomic64_read(&memcomp_pc_psi_mem_full),
+diff --git a/mm/memcomp/tests/.kunitconfig b/mm/memcomp/tests/.kunitconfig
+index 0ba28b1..9abb620 100644
+--- a/mm/memcomp/tests/.kunitconfig
++++ b/mm/memcomp/tests/.kunitconfig
+@@ -23,3 +23,4 @@ CONFIG_NET=y
+ CONFIG_INET=y
+ CONFIG_TCP_CONG_ADVANCED=y
+ CONFIG_TCP_CONG_ROCCET=y
++CONFIG_MEMCOMP_PROACTIVE_CONTROLLER=y
+diff --git a/mm/memcomp/tests/proactive_test.h b/mm/memcomp/tests/proactive_test.h
+new file mode 100644
+index 0000000..0e663b5
+--- /dev/null
++++ b/mm/memcomp/tests/proactive_test.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _MM_MEMCOMP_TESTS_PROACTIVE_TEST_H
++#define _MM_MEMCOMP_TESTS_PROACTIVE_TEST_H
++
++#if IS_ENABLED(CONFIG_MEMCOMP_PROACTIVE_CONTROLLER)
++
++static void memcomp_test_proactive_uid_group_name(struct kunit *test)
++{
++	KUNIT_EXPECT_TRUE(test,
++		memcomp_pc_uid_group_name("apps", "uid_10272"));
++	KUNIT_EXPECT_TRUE(test,
++		memcomp_pc_uid_group_name("mimd", "uid_10193"));
++	KUNIT_EXPECT_FALSE(test,
++		memcomp_pc_uid_group_name("apps", "uid_9999"));
++	KUNIT_EXPECT_FALSE(test,
++		memcomp_pc_uid_group_name("other", "uid_10000"));
++	KUNIT_EXPECT_FALSE(test,
++		memcomp_pc_uid_group_name("apps", "camera"));
++	KUNIT_EXPECT_FALSE(test,
++		memcomp_pc_uid_group_name("mimd", "uid_notnum"));
++	KUNIT_EXPECT_FALSE(test,
++		memcomp_pc_uid_group_name("mimd", "uid_10000_suffix"));
++}
++
++#endif
++
++#endif /* _MM_MEMCOMP_TESTS_PROACTIVE_TEST_H */
+diff --git a/mm/memcomp/tests/suite.h b/mm/memcomp/tests/suite.h
+index ac6cc8e..091a7c5 100644
+--- a/mm/memcomp/tests/suite.h
++++ b/mm/memcomp/tests/suite.h
+@@ -74,6 +74,9 @@
+ #include "rollback_test.h"
+ #include "lz4kd_test.h"
+ #include "lz4kds_test.h"
++#ifdef CONFIG_MEMCOMP_PROACTIVE_CONTROLLER
++#include "proactive_test.h"
++#endif
+ 
+ /* Registered first so it runs after every fixture-specific cleanup action. */
+ static void memcomp_test_case_cleanup(void *data)
+@@ -679,6 +682,9 @@ static struct kunit_case memcomp_test_cases[] = {
+ 	KUNIT_CASE(memcomp_test_race_shmem_publish_waiters),
+ 	KUNIT_CASE(memcomp_test_race_token_lifecycle),
+ 	KUNIT_CASE(memcomp_test_race_rollback),
++#ifdef CONFIG_MEMCOMP_PROACTIVE_CONTROLLER
++	KUNIT_CASE(memcomp_test_proactive_uid_group_name),
++#endif
+ #if IS_ENABLED(CONFIG_CRYPTO_LZ4KD)
+ 	KUNIT_CASE(memcomp_test_lz4kd_crypto_roundtrip),
+ 	KUNIT_CASE(memcomp_test_lz4kd_delta_roundtrip),
+-- 
+2.43.0
