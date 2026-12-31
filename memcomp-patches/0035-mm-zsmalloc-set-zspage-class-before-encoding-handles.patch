@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 31 Dec 2026 11:03:00 +0800
+Subject: [PATCH] mm/zsmalloc: set zspage class before encoding handles
+
+0034 encodes the size class index into each object location so zs_free()
+can select the class without pool->lock.  A fresh zspage is zeroed, and
+zs_malloc() calls obj_malloc() before set_zspage_mapping(), so the first
+object of every new zspage encoded class_idx 0.  zs_free() then chose size
+class 0 and corrupted its metadata when freeing concurrent mixed-size
+objects.
+
+Initialize zspage->class in alloc_zspage(), matching newer upstream
+zsmalloc, so every handle carries the real class index.
+
+Fixes: 0034 ("mm/zsmalloc: reduce zs_free() lock contention")
+Signed-off-by: Codex <codex@localhost>
+---
+diff --git a/mm/zsmalloc.c b/mm/zsmalloc.c
+--- a/mm/zsmalloc.c
++++ b/mm/zsmalloc.c
+@@ -1124,6 +1124,7 @@ static struct zspage *alloc_zspage(struct zs_pool *pool,
+ 		gfp &= ~__GFP_MOVABLE;
+ 
+ 	zspage->magic = ZSPAGE_MAGIC;
++	zspage->class = class->index;
+ 	migrate_lock_init(zspage);
+ 
+ 	for (i = 0; i < class->pages_per_zspage; i++) {
