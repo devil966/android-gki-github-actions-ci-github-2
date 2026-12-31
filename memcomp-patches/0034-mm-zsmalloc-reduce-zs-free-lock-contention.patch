@@ -1,0 +1,525 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 31 Dec 2026 10:20:00 +0800
+Subject: [PATCH] mm/zsmalloc: reduce zs_free() lock contention
+
+Port the Linux 7.3 zsmalloc zs_free() lock contention series to the
+Android 6.1 zsmalloc implementation:
+
+- Encode the size class index in the object location value and use it
+  to select the size class without taking pool->lock on 64-bit builds.
+- Add per-size-class locking for allocation, freeing, fullness lists,
+  statistics, compaction and deferred free paths so zs_free() only
+  contends on its own class.
+- Release the class lock before freeing empty zspage pages, avoiding
+  zone->lock waits inside the class critical section.
+- Keep the 6.1 object-location tag bit and the existing 6.1 page-based
+  zspage helpers; 32-bit and narrow-object fallback paths retain the
+  pool->lock lookup.
+
+The change is internal to mm/zsmalloc.c and preserves exported symbols
+and KMI.
+
+Signed-off-by: Codex <codex@localhost>
+---
+diff --git a/mm/zsmalloc.c b/mm/zsmalloc.c
+--- a/mm/zsmalloc.c
++++ b/mm/zsmalloc.c
+@@ -83,7 +83,7 @@
+ #define ZS_HANDLE_SIZE (sizeof(unsigned long))
+ 
+ /*
+- * Object location (<PFN>, <obj_idx>) is encoded as
++ * Object location (<PFN>, <class_idx>, <obj_idx>) is encoded as
+  * a single (unsigned long) handle value.
+  *
+  * Note that object index <obj_idx> starts from 0.
+@@ -96,7 +96,7 @@
+ #define MAX_POSSIBLE_PHYSMEM_BITS MAX_PHYSMEM_BITS
+ #else
+ /*
+- * If this definition of MAX_PHYSMEM_BITS is used, OBJ_INDEX_BITS will just
++ * If this definition of MAX_PHYSMEM_BITS is used, ZS_OBJ_PFN_SHIFT will just
+  * be PAGE_SHIFT
+  */
+ #define MAX_POSSIBLE_PHYSMEM_BITS BITS_PER_LONG
+@@ -114,8 +114,20 @@
+  */
+ #define OBJ_ALLOCATED_TAG 1
+ #define OBJ_TAG_BITS 1
+-#define OBJ_INDEX_BITS	(BITS_PER_LONG - _PFN_BITS - OBJ_TAG_BITS)
+-#define OBJ_INDEX_MASK	((_AC(1, UL) << OBJ_INDEX_BITS) - 1)
++
++/*
++ * obj is encoded as [PFN | class_idx | obj_idx | tag]:
++ *
++ *   |<-- _PFN_BITS -->|<-- ZS_OBJ_CLASS_BITS -->|<-- ZS_OBJ_IDX_BITS -->|<-- tag -->|
++ *   +-----------------+-------------------------+-----------------------+------------+
++ *   |       PFN       |        class_idx        |        obj_idx        |  0         |
++ *   +-----------------+-------------------------+-----------------------+------------+
++ *
++ * Encoding class_idx into obj lets zs_free() locate the size_class without
++ * holding pool->lock. class_idx is invariant across page migration (only PFN
++ * is rewritten), so a lockless read of obj always yields a valid class_idx.
++ */
++#define ZS_OBJ_PFN_SHIFT	(BITS_PER_LONG - _PFN_BITS)
+ 
+ #define HUGE_BITS	1
+ #define FULLNESS_BITS	2
+@@ -123,9 +135,51 @@
+ #define ISOLATED_BITS	3
+ #define MAGIC_VAL_BITS	8
+ 
++/*
++ * Bits to index a page within a zspage = ceil(log2(ZS_MAX_PAGES_PER_ZSPAGE)).
++ */
++#if ZS_MAX_PAGES_PER_ZSPAGE <= 4
++#define ZS_PAGES_PER_ZSPAGE_BITS	2
++#elif ZS_MAX_PAGES_PER_ZSPAGE <= 8
++#define ZS_PAGES_PER_ZSPAGE_BITS	3
++#elif ZS_MAX_PAGES_PER_ZSPAGE <= 16
++#define ZS_PAGES_PER_ZSPAGE_BITS	4
++#else
++#error "ZS_MAX_PAGES_PER_ZSPAGE out of expected range"
++#endif
++
++/*
++ * Bits to index an object within a single PAGE_SIZE at the smallest possible
++ * object size: log2(PAGE_SIZE / 32) = PAGE_SHIFT - 5.
++ */
++#define ZS_OBJS_PER_PAGE_BITS	(PAGE_SHIFT - 5)
++#define ZS_OBJS_PER_ZSPAGE_BITS \
++	(ZS_PAGES_PER_ZSPAGE_BITS + ZS_OBJS_PER_PAGE_BITS)
++
++/*
++ * Encode class_idx only when obj has spare bits; otherwise
++ * ZS_OBJ_CLASS_BITS folds to 0 (32-bit or 64-bit fallback paths).
++ */
++#if BITS_PER_LONG >= 64 && \
++	ZS_OBJ_PFN_SHIFT >= (CLASS_BITS + 1) + OBJ_TAG_BITS + \
++			    ZS_OBJS_PER_ZSPAGE_BITS
++#define ZS_OBJ_CLASS_BITS	(CLASS_BITS + 1)
++#else
++#define ZS_OBJ_CLASS_BITS	0
++#endif
++#define ZS_OBJ_CLASS_MASK	((_AC(1, UL) << ZS_OBJ_CLASS_BITS) - 1)
++
++#define ZS_OBJ_IDX_BITS		(ZS_OBJ_PFN_SHIFT - ZS_OBJ_CLASS_BITS - \
++				 OBJ_TAG_BITS)
++#define ZS_OBJ_IDX_MASK		((_AC(1, UL) << ZS_OBJ_IDX_BITS) - 1)
++
++#if ZS_OBJ_IDX_BITS < ZS_PAGES_PER_ZSPAGE_BITS
++#error "zsmalloc: ZS_OBJ_IDX_BITS too small"
++#endif
++
+ /* ZS_MIN_ALLOC_SIZE must be multiple of ZS_ALIGN */
+ #define ZS_MIN_ALLOC_SIZE \
+-	MAX(32, (ZS_MAX_PAGES_PER_ZSPAGE << PAGE_SHIFT >> OBJ_INDEX_BITS))
++	MAX(32, (ZS_MAX_PAGES_PER_ZSPAGE << PAGE_SHIFT >> ZS_OBJ_IDX_BITS))
+ /* each chunk includes extra space to keep handle */
+ #define ZS_MAX_ALLOC_SIZE	PAGE_SIZE
+ 
+@@ -190,6 +244,7 @@
+ static size_t huge_class_size;
+ 
+ struct size_class {
++	spinlock_t lock;
+ 	struct list_head fullness_list[NR_ZS_FULLNESS];
+ 	/*
+ 	 * Size of objects stored in this class. Must be multiple
+@@ -352,10 +407,13 @@
+ 	kmem_cache_free(pool->zspage_cachep, zspage);
+ }
+ 
+-/* pool->lock(which owns the handle) synchronizes races */
++/*
++ * Pairs with READ_ONCE() in handle_to_obj(): zs_free() may read the handle
++ * locklessly, so prevent store tearing here.
++ */
+ static void record_obj(unsigned long handle, unsigned long obj)
+ {
+-	*(unsigned long *)handle = obj;
++	WRITE_ONCE(*(unsigned long *)handle, obj);
+ }
+ 
+ /* zpool driver */
+@@ -594,13 +652,13 @@
+ 		if (class->index != i)
+ 			continue;
+ 
+-		spin_lock(&pool->lock);
++		spin_lock(&class->lock);
+ 		class_almost_full = zs_stat_get(class, CLASS_ALMOST_FULL);
+ 		class_almost_empty = zs_stat_get(class, CLASS_ALMOST_EMPTY);
+ 		obj_allocated = zs_stat_get(class, OBJ_ALLOCATED);
+ 		obj_used = zs_stat_get(class, OBJ_USED);
+ 		freeable = zs_can_compact(class);
+-		spin_unlock(&pool->lock);
++		spin_unlock(&class->lock);
+ 
+ 		objs_per_zspage = class->objs_per_zspage;
+ 		pages_used = obj_allocated / objs_per_zspage *
+@@ -824,38 +882,47 @@
+ static void obj_to_location(unsigned long obj, struct page **page,
+ 				unsigned int *obj_idx)
+ {
+-	obj >>= OBJ_TAG_BITS;
+-	*page = pfn_to_page(obj >> OBJ_INDEX_BITS);
+-	*obj_idx = (obj & OBJ_INDEX_MASK);
++	*page = pfn_to_page(obj >> ZS_OBJ_PFN_SHIFT);
++	*obj_idx = (obj >> OBJ_TAG_BITS) & ZS_OBJ_IDX_MASK;
+ }
+ 
+ static void obj_to_page(unsigned long obj, struct page **page)
+ {
+-	obj >>= OBJ_TAG_BITS;
+-	*page = pfn_to_page(obj >> OBJ_INDEX_BITS);
++	*page = pfn_to_page(obj >> ZS_OBJ_PFN_SHIFT);
+ }
+ 
+ /**
+- * location_to_obj - get obj value encoded from (<page>, <obj_idx>)
++ * location_to_obj - encode (<page>, <obj_idx>, <class_idx>) into obj value
+  * @page: page object resides in zspage
+  * @obj_idx: object index
++ * @class_idx: size class index; ignored when ZS_OBJ_CLASS_BITS == 0
+  */
+-static unsigned long location_to_obj(struct page *page, unsigned int obj_idx)
++static unsigned long location_to_obj(struct page *page, unsigned int obj_idx,
++				     unsigned int class_idx)
+ {
+ 	unsigned long obj;
+ 
+-	obj = page_to_pfn(page) << OBJ_INDEX_BITS;
+-	obj |= obj_idx & OBJ_INDEX_MASK;
+-	obj <<= OBJ_TAG_BITS;
++	obj = page_to_pfn(page) << ZS_OBJ_PFN_SHIFT;
++	obj |= (unsigned long)(class_idx & ZS_OBJ_CLASS_MASK) <<
++		(ZS_OBJ_IDX_BITS + OBJ_TAG_BITS);
++	obj |= (obj_idx & ZS_OBJ_IDX_MASK) << OBJ_TAG_BITS;
+ 
+ 	return obj;
+ }
+ 
+ static unsigned long handle_to_obj(unsigned long handle)
+ {
+-	return *(unsigned long *)handle;
++	return READ_ONCE(*(unsigned long *)handle);
+ }
+ 
++#if (ZS_OBJ_CLASS_BITS > 0) || defined(CONFIG_COMPACTION)
++static unsigned int obj_to_class_idx(unsigned long obj)
++{
++	return (obj >> (ZS_OBJ_IDX_BITS + OBJ_TAG_BITS)) &
++		ZS_OBJ_CLASS_MASK;
++}
++#endif
++
+ static bool obj_allocated(struct page *page, void *obj, unsigned long *phandle)
+ {
+ 	unsigned long handle;
+@@ -929,7 +996,7 @@
+ static void __free_zspage(struct zs_pool *pool, struct size_class *class,
+ 				struct zspage *zspage)
+ {
+-	assert_spin_locked(&pool->lock);
++	assert_spin_locked(&class->lock);
+ 
+ 	__free_zspage_pages(zspage);
+ 	cache_free_zspage(pool, zspage);
+@@ -940,15 +1007,15 @@
+ }
+ 
+ /*
+- * Detach an empty zspage from its fullness list under pool->lock and account
++ * Detach an empty zspage from its fullness list under class->lock and account
+  * it as freed. The caller holds all page locks; __free_zspage_pages() and
+- * cache_free_zspage() can then run without holding pool->lock or waiting on
++ * cache_free_zspage() can then run without holding class->lock or waiting on
+  * zone->lock while other CPUs allocate/free objects.
+  */
+ static struct zspage *detach_free_zspage(struct zs_pool *pool,
+ 					 struct size_class *class, struct zspage *zspage)
+ {
+-	assert_spin_locked(&pool->lock);
++	assert_spin_locked(&class->lock);
+ 
+ 	if (!trylock_zspage(zspage)) {
+ 		kick_deferred_free(pool);
+@@ -1445,7 +1512,7 @@
+ 	kunmap_atomic(vaddr);
+ 	mod_zspage_inuse(zspage, 1);
+ 
+-	obj = location_to_obj(m_page, obj);
++	obj = location_to_obj(m_page, obj, class->index);
+ 
+ 	return obj;
+ }
+@@ -1479,8 +1546,8 @@
+ 	size += ZS_HANDLE_SIZE;
+ 	class = pool->size_class[get_size_class_index(size)];
+ 
+-	/* pool->lock effectively protects the zpage migration */
+-	spin_lock(&pool->lock);
++	/* class->lock protects the fullness list and zpage allocation. */
++	spin_lock(&class->lock);
+ 	zspage = find_get_zspage(class);
+ 	if (likely(zspage)) {
+ 		obj = obj_malloc(pool, zspage, handle);
+@@ -1488,12 +1555,12 @@
+ 		fix_fullness_group(class, zspage);
+ 		record_obj(handle, obj);
+ 		class_stat_inc(class, OBJ_USED, 1);
+-		spin_unlock(&pool->lock);
++		spin_unlock(&class->lock);
+ 
+ 		return handle;
+ 	}
+ 
+-	spin_unlock(&pool->lock);
++	spin_unlock(&class->lock);
+ 
+ 	zspage = alloc_zspage(pool, class, gfp);
+ 	if (!zspage) {
+@@ -1501,7 +1568,7 @@
+ 		return (unsigned long)ERR_PTR(-ENOMEM);
+ 	}
+ 
+-	spin_lock(&pool->lock);
++	spin_lock(&class->lock);
+ 	obj = obj_malloc(pool, zspage, handle);
+ 	newfg = get_fullness_group(class, zspage);
+ 	insert_zspage(class, zspage, newfg);
+@@ -1514,7 +1581,7 @@
+ 
+ 	/* We completely set up zspage so mark them as movable */
+ 	SetZsPageMovable(pool, zspage);
+-	spin_unlock(&pool->lock);
++	spin_unlock(&class->lock);
+ 
+ 	return handle;
+ }
+@@ -1546,11 +1613,60 @@
+ 	mod_zspage_inuse(zspage, -1);
+ }
+ 
++/*
++ * Resolve @handle to its zspage / size_class and acquire class->lock.
++ *
++ * When class_idx is encoded in obj, it is invariant under page migration, so
++ * the handle can be read locklessly to pick the size_class. Once class->lock
++ * is held migration is blocked and the handle is re-read to obtain a stable
++ * PFN. Otherwise fall back to pool->lock for the lookup.
++ */
++#if ZS_OBJ_CLASS_BITS > 0
++static inline void obj_class_get_and_lock(struct zs_pool *pool,
++					  unsigned long handle,
++					  unsigned long *objp,
++					  struct zspage **zspagep,
++					  struct size_class **classp)
++	__acquires(&(*classp)->lock)
++{
++	struct page *f_page;
++	unsigned long obj;
++
++	obj = handle_to_obj(handle);
++	*classp = pool->size_class[obj_to_class_idx(obj)];
++	spin_lock(&(*classp)->lock);
++	/* Re-read under class->lock: PFN is now stable vs migration. */
++	obj = handle_to_obj(handle);
++	obj_to_page(obj, &f_page);
++	*zspagep = get_zspage(f_page);
++	*objp = obj;
++}
++#else
++static inline void obj_class_get_and_lock(struct zs_pool *pool,
++					  unsigned long handle,
++					  unsigned long *objp,
++					  struct zspage **zspagep,
++					  struct size_class **classp)
++	__acquires(&(*classp)->lock)
++{
++	struct page *f_page;
++	unsigned long obj;
++
++	spin_lock(&pool->lock);
++	obj = handle_to_obj(handle);
++	obj_to_page(obj, &f_page);
++	*zspagep = get_zspage(f_page);
++	*classp = zspage_class(pool, *zspagep);
++	spin_lock(&(*classp)->lock);
++	spin_unlock(&pool->lock);
++	*objp = obj;
++}
++#endif
++
+ void zs_free(struct zs_pool *pool, unsigned long handle)
+ {
+ 	struct zspage *zspage;
+ 	struct zspage *zspage_to_free = NULL;
+-	struct page *f_page;
+ 	unsigned long obj;
+ 	struct size_class *class;
+ 	enum fullness_group fullness;
+@@ -1558,22 +1674,14 @@
+ 	if (IS_ERR_OR_NULL((void *)handle))
+ 		return;
+ 
+-	/*
+-	 * The pool->lock protects the race with zpage's migration
+-	 * so it's safe to get the page from handle.
+-	 */
+-	spin_lock(&pool->lock);
+-	obj = handle_to_obj(handle);
+-	obj_to_page(obj, &f_page);
+-	zspage = get_zspage(f_page);
+-	class = zspage_class(pool, zspage);
++	obj_class_get_and_lock(pool, handle, &obj, &zspage, &class);
+ 
+ 	obj_free(class->size, obj);
+ 	class_stat_dec(class, OBJ_USED, 1);
+ 	fullness = fix_fullness_group(class, zspage);
+ 	if (fullness == ZS_EMPTY)
+ 		zspage_to_free = detach_free_zspage(pool, class, zspage);
+-	spin_unlock(&pool->lock);
++	spin_unlock(&class->lock);
+ 
+ 	if (zspage_to_free) {
+ 		__free_zspage_pages(zspage_to_free);
+@@ -1937,11 +2045,13 @@
+ 	pool = zspage->pool;
+ 
+ 	/*
+-	 * The pool's lock protects the race between zpage migration
+-	 * and zs_free.
++	 * pool->lock serializes handle reads by zs_map_object() and
++	 * zs_obj_write() against migration. class->lock serializes migration
++	 * against zs_free() and allocation/free of objects.
+ 	 */
+ 	spin_lock(&pool->lock);
+ 	class = zspage_class(pool, zspage);
++	spin_lock(&class->lock);
+ 
+ 	/* the migrate_write_lock protects zpage access via zs_map_object */
+ 	migrate_write_lock(zspage);
+@@ -1962,8 +2072,8 @@
+ 
+ 			old_obj = handle_to_obj(handle);
+ 			obj_to_location(old_obj, &dummy, &obj_idx);
+-			new_obj = (unsigned long)location_to_obj(newpage,
+-								obj_idx);
++			new_obj = location_to_obj(newpage, obj_idx,
++						  obj_to_class_idx(old_obj));
+ 			record_obj(handle, new_obj);
+ 		}
+ 	}
+@@ -1975,8 +2085,9 @@
+ 	 * Since we complete the data copy and set up new zspage structure,
+ 	 * it's okay to release the pool's lock.
+ 	 */
+-	spin_unlock(&pool->lock);
+ 	migrate_write_unlock(zspage);
++	spin_unlock(&class->lock);
++	spin_unlock(&pool->lock);
+ 
+ 	get_page(newpage);
+ 	if (page_zone(newpage) != page_zone(page)) {
+@@ -2031,9 +2142,9 @@
+ 		if (class->index != i)
+ 			continue;
+ 
+-		spin_lock(&pool->lock);
++		spin_lock(&class->lock);
+ 		list_splice_init(&class->fullness_list[ZS_EMPTY], &free_pages);
+-		spin_unlock(&pool->lock);
++		spin_unlock(&class->lock);
+ 	}
+ 
+ 	list_for_each_entry_safe(zspage, tmp, &free_pages, list) {
+@@ -2043,9 +2154,9 @@
+ 		get_zspage_mapping(zspage, &class_idx, &fullness);
+ 		VM_BUG_ON(fullness != ZS_EMPTY);
+ 		class = pool->size_class[class_idx];
+-		spin_lock(&pool->lock);
++		spin_lock(&class->lock);
+ 		__free_zspage(pool, class, zspage);
+-		spin_unlock(&pool->lock);
++		spin_unlock(&class->lock);
+ 	}
+ };
+ 
+@@ -2107,10 +2218,12 @@
+ 	unsigned long pages_freed = 0;
+ 
+ 	/*
+-	 * protect the race between zpage migration and zs_free
+-	 * as well as zpage allocation/free
++	 * pool->lock protects handle reads by zs_map_object()/zs_obj_write()
++	 * against migration. class->lock protects fullness lists and object
++	 * allocation/free, including zs_free().
+ 	 */
+ 	spin_lock(&pool->lock);
++	spin_lock(&class->lock);
+ 	while ((src_zspage = isolate_zspage(class, true))) {
+ 		/* protect someone accessing the zspage(i.e., zs_map_object) */
+ 		migrate_write_lock(src_zspage);
+@@ -2135,7 +2248,7 @@
+ 			putback_zspage(class, dst_zspage);
+ 			migrate_write_unlock(dst_zspage);
+ 			dst_zspage = NULL;
+-			if (spin_is_contended(&pool->lock))
++			if (spin_is_contended(&class->lock))
+ 				break;
+ 		}
+ 
+@@ -2151,6 +2264,7 @@
+ 
+ 			migrate_write_unlock(src_zspage);
+ 			zspage_to_free = detach_free_zspage(pool, class, src_zspage);
++			spin_unlock(&class->lock);
+ 			spin_unlock(&pool->lock);
+ 			if (zspage_to_free) {
+ 				__free_zspage_pages(zspage_to_free);
+@@ -2159,10 +2273,12 @@
+ 			}
+ 		} else {
+ 			migrate_write_unlock(src_zspage);
++			spin_unlock(&class->lock);
+ 			spin_unlock(&pool->lock);
+ 		}
+ 		cond_resched();
+ 		spin_lock(&pool->lock);
++		spin_lock(&class->lock);
+ 	}
+ 
+ 	if (src_zspage) {
+@@ -2170,6 +2286,7 @@
+ 		migrate_write_unlock(src_zspage);
+ 	}
+ 
++	spin_unlock(&class->lock);
+ 	spin_unlock(&pool->lock);
+ 
+ 	return pages_freed;
+@@ -2182,10 +2299,9 @@
+ 	unsigned long pages_freed = 0;
+ 
+ 	/*
+-	 * Pool compaction is performed under pool->lock so it is basically
+-	 * single-threaded. Having more than one thread in __zs_compact()
+-	 * will increase pool->lock contention, which will impact other
+-	 * zsmalloc operations that need pool->lock.
++	 * Pool compaction is performed under pool->lock and class->lock so it is
++	 * basically single-threaded. Having more than one thread in
++	 * __zs_compact() will increase contention on those locks.
+ 	 */
+ 	if (atomic_xchg(&pool->compaction_in_progress, 1))
+ 		return 0;
+@@ -2351,6 +2467,7 @@
+ 		if (!class)
+ 			goto err;
+ 
++		spin_lock_init(&class->lock);
+ 		class->size = size;
+ 		class->index = i;
+ 		class->pages_per_zspage = pages_per_zspage;
